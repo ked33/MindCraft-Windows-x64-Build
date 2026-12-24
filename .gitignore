@@ -1,4 +1,12 @@
+# OS & Editor
 .DS_Store
 .idea/
 .vscode/
-dist/
+
+# Rust & App Build Outputs
+/app/target/
+/app/shots/
+/app/checks/
+*.app/
+*.dmg
+/dist/
