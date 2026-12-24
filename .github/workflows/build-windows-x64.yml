@@ -1,29 +1,18 @@
-name: Build Windows x64
+name: Build MindCraft Windows x64
 
 on:
   push:
     branches:
       - main
-    paths:
-      - '.github/workflows/build-windows-x64.yml'
-      - 'README.md'
-      - 'LICENSE'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
-    inputs:
-      source_ref:
-        description: 'MindCraft source branch, tag, or commit SHA'
-        required: true
-        default: main
-        type: string
-  repository_dispatch:
-    types:
-      - build-windows-x64
 
 permissions:
   contents: read
 
 env:
-  SOURCE_REPOSITORY: gnawlrak/MindCraft
   RUST_TARGET: x86_64-pc-windows-msvc
 
 jobs:
@@ -33,12 +22,9 @@ jobs:
     timeout-minutes: 45
 
     steps:
-      - name: Checkout MindCraft source
+      - name: Checkout source
         uses: actions/checkout@v4
         with:
-          repository: ${{ env.SOURCE_REPOSITORY }}
-          ref: ${{ github.event.client_payload.source_ref || inputs.source_ref || 'main' }}
-          path: source
           fetch-depth: 1
 
       - name: Install Rust toolchain
@@ -49,61 +35,55 @@ jobs:
       - name: Cache Cargo build data
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: source/app
+          workspaces: app
 
       - name: Compile test binaries
-        working-directory: source/app
+        working-directory: app
         run: cargo test --locked --target $env:RUST_TARGET --no-run
 
-      - name: Build release binary
-        working-directory: source/app
+      - name: Build release executable
+        working-directory: app
         run: cargo build --release --locked --target $env:RUST_TARGET
 
-      - name: Package artifact
+      - name: Prepare direct artifacts
         id: package
         shell: pwsh
         env:
           RUST_TARGET: ${{ env.RUST_TARGET }}
         run: |
-          $cargoToml = Get-Content -LiteralPath 'source/app/Cargo.toml' -Raw
+          $cargoToml = Get-Content -LiteralPath 'app/Cargo.toml' -Raw
           $version = [regex]::Match($cargoToml, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
           if ([string]::IsNullOrWhiteSpace($version)) {
-            throw 'Could not read the MindCraft version from source/app/Cargo.toml.'
+            throw 'Could not read the MindCraft version from app/Cargo.toml.'
           }
 
-          $sourceSha = (git -C source rev-parse --short=12 HEAD).Trim()
+          $sourceSha = (git rev-parse --short=12 HEAD).Trim()
           if ([string]::IsNullOrWhiteSpace($sourceSha)) {
-            throw 'Could not read the checked-out MindCraft commit SHA.'
+            throw 'Could not read the checked-out source commit SHA.'
           }
 
           $artifactName = "MindCraft-$version-windows-x64-$sourceSha"
-          $binary = "source/app/target/$env:RUST_TARGET/release/MindCraft.exe"
+          $binary = "app/target/$env:RUST_TARGET/release/MindCraft.exe"
           if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) {
-            throw "Release binary was not produced: $binary"
+            throw "Release executable was not produced: $binary"
           }
 
-          $staging = Join-Path $PWD 'dist/staging'
-          New-Item -ItemType Directory -Force -Path $staging | Out-Null
-          Copy-Item -LiteralPath $binary -Destination (Join-Path $staging 'MindCraft.exe')
-          Copy-Item -LiteralPath 'source/README.md' -Destination (Join-Path $staging 'README.md')
-          Copy-Item -LiteralPath 'source/LICENSE' -Destination (Join-Path $staging 'LICENSE')
-          $licenses = Join-Path $staging 'licenses'
-          New-Item -ItemType Directory -Force -Path $licenses | Out-Null
-          Copy-Item -LiteralPath 'source/app/LUCIDE-LICENSE' -Destination (Join-Path $licenses 'LUCIDE-LICENSE')
-          $zip = Join-Path $PWD "dist/$artifactName.zip"
-          Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $zip -CompressionLevel Optimal
-          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-          "$hash  $([IO.Path]::GetFileName($zip))" | Set-Content -LiteralPath (Join-Path $PWD 'dist/SHA256SUMS.txt') -Encoding utf8NoBOM
+          $dist = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $executableName = "$artifactName.exe"
+          $executable = Join-Path $dist $executableName
+          Copy-Item -LiteralPath $binary -Destination $executable
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $dist 'LICENSE')
+          Copy-Item -LiteralPath 'app/LUCIDE-LICENSE' -Destination (Join-Path $dist 'LUCIDE-LICENSE')
 
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $executable).Hash.ToLowerInvariant()
+          "$hash  $executableName" | Set-Content -LiteralPath (Join-Path $dist 'SHA256SUMS.txt') -Encoding utf8NoBOM
           "artifact_name=$artifactName" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8NoBOM
-          "source_sha=$sourceSha" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8NoBOM
 
-      - name: Upload Windows x64 artifact
+      - name: Upload Windows x64 files
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.package.outputs.artifact_name }}
-          path: |
-            dist/*.zip
-            dist/SHA256SUMS.txt
+          path: dist/*
           if-no-files-found: error
           retention-days: 30
