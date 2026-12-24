@@ -51,9 +51,9 @@ jobs:
         with:
           workspaces: source/app
 
-      - name: Run tests
+      - name: Compile test binaries
         working-directory: source/app
-        run: cargo test --locked --target $env:RUST_TARGET
+        run: cargo test --locked --target $env:RUST_TARGET --no-run
 
       - name: Build release binary
         working-directory: source/app

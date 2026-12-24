@@ -24,7 +24,7 @@ gh api repos/ked33/MindCraft-Windows-x64-Build/dispatches \
   -f 'client_payload[source_ref]=main'
 ```
 
-工作流会先运行 `cargo test --locked`，测试成功后才执行 Release 构建和 ZIP 打包。
+工作流会先使用 `cargo test --locked --no-run` 编译测试二进制，再执行 Release 构建和 ZIP 打包。这样可以验证 Windows x64 的测试代码可编译，同时避免运行依赖图形环境或平台行为的 UI 测试。
 
 ## 许可证
 
