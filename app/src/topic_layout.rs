@@ -5,7 +5,16 @@ use std::sync::Arc;
 
 pub(super) const TITLE_MAX_WIDTH: f32 = 300.;
 
-pub(super) fn padding(role: &str, compact: bool, file_theme: bool) -> Vec2 {
+pub(super) fn padding(role: &str, compact: bool, file_theme: bool, font: f32) -> Vec2 {
+    // Width is measured from visible ink, so allow a small gap for the missing
+    // side bearings. Interpolate one extra unit from 20 to 30 map units and
+    // cap already spacious central topics. View zoom never affects layout.
+    let extra = ((font - 20.) / 10.).clamp(0., 1.);
+    let base = base_padding(role, compact, file_theme);
+    (base + vec2(2. + extra, 1. + extra)).min(vec2(30., 16.))
+}
+
+fn base_padding(role: &str, compact: bool, file_theme: bool) -> Vec2 {
     // ramo's compact table also applies to documents without a theme.
     if compact {
         return match role {

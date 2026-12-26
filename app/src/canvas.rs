@@ -471,7 +471,6 @@ impl Map {
         } else {
             tint(accent, 0.085)
         });
-        let pad = topic_layout::padding(role, self.compact, theme.is_object());
         let font = if role == "callout" {
             12.
         } else if classic {
@@ -480,6 +479,7 @@ impl Map {
             match depth { 0 => 24., 1 => 17., _ => 15. }
         };
         let font = style.length("fo:font-size").unwrap_or(font).clamp(4., 160.);
+        let pad = topic_layout::padding(role, self.compact, theme.is_object(), font);
         let fg = style.color("fo:color").unwrap_or_else(|| if role == "callout" { rgb(0x3b2f00) } else if classic && own.is_none() && role=="mainTopic" {if self.dark_paper { rgb(0xe8ebf0) } else { rgb(0x333333) }} else if classic && own.is_none() && role=="subTopic" {if self.dark_paper { rgb(0xdde2eb) } else { rgb(0x0a0e16) }} else {foreground(if fill.a()<128 {if self.dark_paper { Color::from_rgb(24, 26, 32) } else { Color::WHITE }} else {fill})});
         let bold = matches!(style.text("fo:font-weight"), "bold"|"bolder") || style.get("fo:font-weight").map_or(classic && depth==0, |v| v.as_u64().or_else(|| v.as_str()?.parse().ok()).unwrap_or(0)>=600);
         // The central topic's explicit branch style supplies its main branches' defaults.
@@ -2415,29 +2415,59 @@ mod tests {
             let close = |got: Vec2, want: Vec2| assert!((got-want).abs().max_elem() <= 2., "{got:?} expected {want:?}");
             let root = topic("城市漫步");
             // Match the actual face (including machines without a CJK font).
-            // The unthemed layout has 14/8 padding and no fixed title width.
-            let expected = |name: &str, font: f32, bold: bool| {
+            let expected = |name: &str, font: f32, bold: bool, pad: Vec2| {
                 let g = ctx.debug_painter().layout_no_wrap(name.to_owned(), FontId::proportional(font), Color::WHITE);
                 let w = g.mesh_bounds.width() + if bold { font * 0.035 } else { 0. };
-                vec2(w + 28., g.size().y.max(g.mesh_bounds.height()).max(1.2 * font) + 16.)
+                vec2(w, g.size().y.max(g.mesh_bounds.height()).max(1.2 * font)) + pad * 2.
             };
-            close(root.rect.size(), expected("城市漫步", 30., true));
+            close(root.rect.size(), expected("城市漫步", 30., true, vec2(17., 10.)));
             assert_eq!(root.fill, rgb(0x3949ab));
+            let size = expected("挑一束花", 14., false, vec2(16., 9.));
             for (name, side, row) in [("清晨市集",1.,-1.),("沿河慢走",1.,1.),("午后书店",-1.,1.),("日落天台",-1.,-1.)] {
                 let n = topic(name);
                 let x = side * (50. + (root.rect.width() + n.rect.width()) * 0.5);
-                let y = row * (expected("挑一束花", 14., false).y + (6. + 56.) * 0.5);
+                let y = row * (size.y + (6. + 56.) * 0.5);
                 close(n.rect.center() - root.rect.center(), vec2(x, y));
-                close(n.rect.size(), expected(name, 18., false));
+                close(n.rect.size(), expected(name, 18., false, vec2(16., 9.)));
                 assert_eq!(n.fill, rgb(0xeeeeee));
             }
             let leaf = topic("挑一束花");
             let parent = topic("清晨市集");
-            let size = expected("挑一束花", 14., false);
             close(leaf.rect.size(), size);
             close(leaf.rect.right_bottom() - parent.rect.right_center(), vec2(26. + size.x, -(size.y + 6.) * 0.5));
             assert_eq!(leaf.shape,"underline");
             assert_eq!(leaf.fill, Color::TRANSPARENT);
+        });
+    }
+
+    #[test]
+    fn subtopic_padding_tracks_resolved_font_with_a_small_upper_bound() {
+        let sheet = json!({
+            "theme":{"subTopic":{"properties":{"fo:font-size":"15pt"}}},
+            "rootTopic":{"id":"r","title":"Root","children":{"attached":[
+                {"id":"m","title":"Main","children":{"attached":[
+                    {"id":"a","title":"Text"},
+                    {"id":"b","title":"Text","style":{"properties":{"fo:font-size":"25px"}}},
+                    {"id":"c","title":"Text","style":{"properties":{"fo:font-size":"48px"}}}
+                ]}}
+            ]}}
+        });
+        let _ = egui::Context::default().run(Default::default(), |ctx| {
+            let mut sheet = sheet.clone();
+            let p = ctx.debug_painter();
+            let normal = Map::build(&p, &sheet, 1, 0);
+            assert_eq!(normal.nodes[0].pad, vec2(30., 16.));
+            assert_eq!(normal.nodes[2].font, 20.);
+            sheet["compactLayoutModeLevel"] = json!("Second");
+            let compact = Map::build(&p, &sheet, 1, 0);
+            for (id, pad) in [("a", vec2(8., 7.)), ("b", vec2(8.5, 7.5)), ("c", vec2(9., 8.))] {
+                for (map, expected) in [(&normal, pad), (&compact, pad - vec2(2., 2.))] {
+                    let n = &map.nodes[map.index_of(id).unwrap()];
+                    assert_eq!(n.pad, expected);
+                    let gap = (n.rect.size() - n.title_text.size) * 0.5;
+                    assert!((gap - expected).abs().max_elem() < 0.01, "{id} {gap:?}");
+                }
+            }
         });
     }
 
@@ -2461,13 +2491,13 @@ mod tests {
             assert!(!uniform_topic_widths(&sheet));
             let natural = Map::build(&p, &sheet, 1, 0);
             let a = &natural.nodes[1];
-            assert_eq!(a.pad, vec2(18., 10.));
-            assert!((a.rect.width() - a.title_text.size.x - 36.).abs() < 0.01);
+            assert_eq!(a.pad, vec2(20., 11.));
+            assert!((a.rect.width() - a.title_text.size.x - 40.).abs() < 0.01);
             assert!(a.rect.width() < natural.nodes[2].rect.width());
             assert!((natural.nodes[3].rect.width() - 270.).abs() < 0.01);
             sheet["compactLayoutModeLevel"] = json!("Second");
             let compact = Map::build(&p, &sheet, 1, 0);
-            assert_eq!(compact.nodes[1].pad, vec2(12., 6.));
+            assert_eq!(compact.nodes[1].pad, vec2(14., 7.));
             assert!((a.rect.width() - compact.nodes[1].rect.width() - 12.).abs() < 0.01);
         });
     }
@@ -2550,8 +2580,8 @@ mod tests {
                     ink = ink.union(t.visual_bounding_rect());
                 }
             }
-            assert!((ink.left() - body.left() - 14.).abs() < 0.01);
-            assert!((body.right() - ink.right() - 14.).abs() < 0.01);
+            assert!((ink.left() - body.left() - 17.).abs() < 0.01);
+            assert!((body.right() - ink.right() - 17.).abs() < 0.01);
         }
     }
 
@@ -2565,7 +2595,7 @@ mod tests {
             let scene = export_scene(ctx, &sheet, 0, 0);
             let n = &scene.nodes[0];
             assert!((n.rect.width() - 225.).abs() < 0.01);
-            assert!((n.title_slot.width() - 119.).abs() < 0.01);
+            assert!((n.title_slot.width() - 115.).abs() < 0.01);
             assert!((n.image_slot.unwrap().right() + 8. - n.title_slot.left()).abs() < 0.01);
             assert!(n.wrapped_lines.len() > 1);
             assert_eq!(n.wrapped_lines.join(" "), "one two three four five six seven eight");
