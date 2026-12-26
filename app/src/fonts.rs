@@ -21,7 +21,6 @@ pub struct FontEntry {
     pub group: &'static str,
 }
 
-#[derive(Default)]
 struct LoadedFont {
     data: Arc<FontData>,
     families: BTreeSet<String>,
