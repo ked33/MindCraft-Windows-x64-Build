@@ -1,5 +1,5 @@
 use super::{at, at_mut, text, Editor};
-use crate::{canvas::PALETTES, document};
+use crate::{canvas::PALETTES, document, palettes::{self, lines as palette_text}};
 use eframe::egui::{self, Color32, RichText, Ui};
 use serde_json::{json, Value};
 include!("topic_inspector.rs");
@@ -46,10 +46,6 @@ fn map_owner(sheet: &Value, target: MapTarget) -> &Value {
         MapTarget::Global => &sheet["theme"]["global"],
     }
 }
-fn palette_text(k: usize) -> String {
-    PALETTES[k].map(|n| format!("#{n:06X}")).join(" ")
-}
-
 fn clear_override(item: &mut Value, key: &str) {
     if let Some(props) = item
         .get_mut("style")
@@ -199,9 +195,23 @@ impl Editor {
         true
     }
     fn choose_palette(&mut self, k: usize) {
-        if self.map_property(MapTarget::Sheet, "multi-line-colors", &palette_text(k)) {
-            self.canvas.palette = k;
-            self.doc.sheets[self.index]["branchbookPalette"] = json!(k);
+        self.map_scheme(Some(k), &palette_text(k));
+    }
+
+    fn map_scheme(&mut self, choice: Option<usize>, lines: &str) {
+        if let Some(prepared) = palettes::prepare(self.sheet(), choice, lines) {
+            self.mark();
+            palettes::apply(&mut self.doc.sheets[self.index], choice, prepared);
+            self.canvas.palette = choice.unwrap_or(0);
+        }
+    }
+
+    pub(crate) fn use_default_palette(&mut self, k: usize) {
+        self.canvas.palette = k;
+        if k != 0 && k < palettes::COUNT {
+            if let Some(prepared) = palettes::prepare(self.sheet(), Some(k), &palette_text(k)) {
+                palettes::apply(&mut self.doc.sheets[self.index], Some(k), prepared);
+            }
         }
     }
 }
@@ -341,6 +351,33 @@ mod tests {
         let palette=locate(frame(&mut e,vec![]),"柔和");click(&mut e,palette);
         assert_eq!(e.sheet()["style"]["properties"]["multi-line-colors"],palette_text(1));
         assert_eq!(e.canvas.palette,1);e.history(true);assert_eq!(e.sheet(),&before);
+    }
+
+    #[test]
+    fn extended_palettes_round_trip_as_one_undo_without_changing_topic_overrides() {
+        let mut e = Editor::new(None,None);
+        e.doc.sheets[0]["theme"]["global"]["properties"]["custom"] = json!(123);
+        e.doc.sheets[0]["rootTopic"]["style"]["properties"]["fo:color"] = json!("#EEDDCC");
+        let before=e.sheet().clone();
+        assert_eq!(palettes::COUNT,23);
+        for i in PALETTES.len()..palettes::COUNT {
+            e.choose_palette(i);
+            assert_eq!(e.canvas.palette,i);
+            assert_eq!(e.sheet()["style"]["properties"]["color-list"],palette_text(i));
+            assert_eq!(e.sheet()["rootTopic"],before["rootTopic"]);
+            assert_eq!(e.sheet()["theme"]["global"],before["theme"]["global"]);
+            assert!(e.sheet()["theme"]["map"]["properties"]["svg:fill"].is_string());
+            e.choose_palette(i);
+            e.history(true);
+            assert_eq!(e.sheet(),&before);
+            e.history(false);
+            assert_eq!(e.canvas.palette,i);
+            e.history(true);
+        }
+        e.use_default_palette(20);
+        assert_eq!(e.sheet()["theme"]["map"]["properties"]["svg:fill"],"#2E3440");
+        e.choose_palette(1);
+        assert!(e.sheet()["theme"]["map"]["properties"]["svg:fill"].is_null());
     }
 
     #[test]

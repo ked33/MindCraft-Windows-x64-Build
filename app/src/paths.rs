@@ -1,37 +1,43 @@
-//! Per-user data locations, with a one-time move of state written by builds
-//! that still carried the pre-release crate name (`Branchbook`).
+//! Portable state is anchored to the executable, independent of the working directory.
 
+#[cfg(test)]
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Folder name used under the platform application-data root.
-pub const DATA_DIR: &str = "MindCraft";
-
-/// Folder name written by builds whose crate was still called `branchbook`.
+pub const DATA_DIR: &str = "data";
+#[cfg(test)]
 const LEGACY_DATA_DIR: &str = "Branchbook";
-
-/// Entries worth carrying over when the folder cannot simply be renamed.
+#[cfg(test)]
 const KNOWN_ENTRIES: [&str; 3] = ["library.json", "recovery", "markers"];
 
-fn base_dir() -> Option<PathBuf> {
-    let home = || std::env::var_os("HOME").map(PathBuf::from);
-    if cfg!(target_os = "macos") {
-        Some(home()?.join("Library/Application Support"))
-    } else if cfg!(windows) {
-        Some(PathBuf::from(std::env::var_os("LOCALAPPDATA")?))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| home().map(|h| h.join(".local/share")))
-    }
+fn root() -> Option<&'static Path> {
+    static ROOT: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        Some(dir.canonicalize().unwrap_or(dir))
+    }).as_deref()
 }
 
-/// Current data folder, migrating a legacy `Branchbook` folder on first use.
 pub fn data_dir() -> Option<PathBuf> {
-    let base = base_dir()?;
-    let current = base.join(DATA_DIR);
-    migrate(&base.join(LEGACY_DATA_DIR), &current);
-    Some(current)
+    Some(root()?.join(DATA_DIR))
+}
+
+pub fn settings_file() -> Option<PathBuf> {
+    Some(root()?.join("config/settings.json"))
+}
+
+/// Files carried beside the program keep working if the drive letter changes.
+pub fn stored(path: &Path) -> &Path {
+    root().and_then(|base| path.strip_prefix(base).ok()).unwrap_or(path)
+}
+
+pub fn resolve(path: &str) -> Option<PathBuf> {
+    let path = Path::new(path);
+    if path.has_root() { return Some(path.to_owned()); }
+    if path.as_os_str().is_empty() || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(root()?.join(path))
 }
 
 /// A named sub-folder of [`data_dir`], such as `recovery` or `markers`.
@@ -39,6 +45,9 @@ pub fn subdir(name: &str) -> Option<PathBuf> {
     data_dir().map(|dir| dir.join(name))
 }
 
+// Historical migration is kept for regression coverage only. Portable builds never
+// move, copy or consult a user's old profile.
+#[cfg(test)]
 /// Move `legacy` into `current` at most once. Existing data is never overwritten
 /// and nothing is deleted that could not be moved: a failed rename falls back to
 /// copying the known entries and leaving the original tree in place.
@@ -60,6 +69,7 @@ pub fn migrate(legacy: &Path, current: &Path) {
     }
 }
 
+#[cfg(test)]
 fn copy_entry(from: &Path, to: &Path) {
     if from.is_file() {
         let _ = fs::copy(from, to);
@@ -69,6 +79,7 @@ fn copy_entry(from: &Path, to: &Path) {
     }
 }
 
+#[cfg(test)]
 fn copy_tree(from: &Path, to: &Path) {
     let Ok(entries) = fs::read_dir(from) else {
         return;
@@ -90,6 +101,16 @@ fn copy_tree(from: &Path, to: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_paths_follow_executable_and_reject_parent_components() {
+        let base = root().unwrap();
+        assert_eq!(data_dir().unwrap(),base.join("data"));
+        assert_eq!(settings_file().unwrap(),base.join("config/settings.json"));
+        let sample = base.join("maps").join("导图.xmind");
+        assert_eq!(resolve(stored(&sample).to_str().unwrap()).unwrap(),sample);
+        assert!(resolve("../outside").is_none());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let nonce = std::time::SystemTime::now()

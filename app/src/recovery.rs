@@ -27,7 +27,7 @@ pub fn write_snapshot(dir: &Path, doc: &Document, source: Option<&Path>) -> Resu
     let owner = format!("{}-{}", std::process::id(), doc.resource_id);
     let meta = json!({
         "owner": owner,
-        "source": source.and_then(|p| p.to_str()),
+        "source": source.and_then(|p| crate::paths::stored(p).to_str()),
         "title": doc.sheets.first().and_then(|s| s["rootTopic"]["title"].as_str()).unwrap_or("未命名导图"),
     });
     let meta_path = dir.join("meta.json");
@@ -48,7 +48,7 @@ pub fn read_snapshot(dir: &Path) -> Option<Snapshot> {
     let doc = Document::open(&archive).ok()?;
     let meta = metadata(dir).unwrap_or_default();
     let owner = meta["owner"].as_str().unwrap_or_default().to_owned();
-    let source = meta["source"].as_str().map(PathBuf::from);
+    let source = meta["source"].as_str().and_then(crate::paths::resolve);
     let title = meta["title"]
         .as_str()
         .filter(|s| !s.is_empty())

@@ -489,37 +489,16 @@ pub fn show(ctx: &egui::Context, sheet: &Value, state: &mut PitchState) {
     let mut flip = 0i32;
     if !first_frame {
         let (click, back) = ctx.input(|i| (i.pointer.primary_clicked(), i.pointer.secondary_clicked()));
-        ctx.input_mut(|i| {
-            let none = egui::Modifiers::NONE;
-            if i.consume_key(none, Key::Escape) {
-                exit = true;
-            }
-            for key in [Key::Space, Key::ArrowRight, Key::ArrowDown, Key::PageDown, Key::Enter] {
-                if i.consume_key(none, key) {
-                    step += 1;
-                }
-            }
-            for key in [Key::ArrowLeft, Key::ArrowUp, Key::PageUp, Key::Backspace] {
-                if i.consume_key(none, key) {
-                    step -= 1;
-                }
-            }
-            if i.consume_key(none, Key::Home) {
-                first = true;
-            }
-            if i.consume_key(none, Key::End) {
-                last = true;
-            }
-            if i.consume_key(none, Key::N) {
-                flip += 1;
-            }
-            if i.consume_key(none, Key::F) {
-                flip += 2;
-            }
-            if i.consume_key(none, Key::H) || i.consume_key(none, egui::Key::Questionmark) {
-                state.help = 9.0;
-            }
-        });
+        use crate::shortcuts::{Bindings, Command as C};
+        let shortcuts = Bindings::current(ctx);
+        exit = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape));
+        if shortcuts.take(ctx,C::Next) { step += 1; }
+        if shortcuts.take(ctx,C::Previous) { step -= 1; }
+        first = shortcuts.take(ctx,C::First);
+        last = shortcuts.take(ctx,C::Last);
+        if shortcuts.take(ctx,C::ShowNotes) { flip += 1; }
+        if shortcuts.take(ctx,C::Fullscreen) { flip += 2; }
+        if shortcuts.take(ctx,C::Help) { state.help=9.0; }
         if click {
             step += 1;
         }
@@ -662,12 +641,15 @@ pub fn show(ctx: &egui::Context, sheet: &Value, state: &mut PitchState) {
                 let counter = format!("{} / {}", state.slide + 1, deck.len());
                 let cg = laid(&p, &counter, 13.0 * s, ink, 200.0 * s);
                 p.galley(egui::pos2(stage.left() + 30.0 * s, hud_y), cg, ink);
-                let hint = if state.help > 0.0 {
-                    "空格 下一张 · ← 上一张 · N 备注 · F 全屏 · Esc 退出"
-                } else {
-                    "N 备注 · F 全屏"
-                };
-                let hg = laid(&p, hint, 13.0 * s, ink, stage.width() - 120.0 * s);
+                use crate::shortcuts::{Bindings, Command as C};
+                let bindings = Bindings::current(ctx);
+                let mut hints = vec![bindings.tip(C::ShowNotes,"备注"),bindings.tip(C::Fullscreen,"全屏")];
+                if state.help > 0.0 {
+                    hints.insert(0,bindings.tip(C::Next,"下一张"));
+                    hints.insert(1,bindings.tip(C::Previous,"上一张"));
+                    hints.push("Esc 退出".to_owned());
+                }
+                let hg = laid(&p, &hints.join(" · "), 13.0 * s, ink, stage.width() - 120.0 * s);
                 p.galley(
                     egui::pos2(stage.right() - 30.0 * s - hg.size().x, hud_y),
                     hg,

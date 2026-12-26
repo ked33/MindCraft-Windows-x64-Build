@@ -824,6 +824,7 @@ pub enum Panel {
 pub enum LeftPanel { Closed, Search, Task }
 pub struct Editor {
     zone_tool: zones::Tool,
+    paste_requested: bool,
     pub doc: Document,
     pub index: usize,
     pub selected: String,
@@ -889,6 +890,7 @@ impl Editor {
         let selected = root_id(&doc.sheets[0]);
         let mut e = Self {
             zone_tool: Default::default(),
+            paste_requested: false,
             doc,
             index: 0,
             selected,
@@ -1977,10 +1979,7 @@ impl Editor {
             "org.xmind.ui.logic.left" => 2,
             _ => 0,
         };
-        self.canvas.palette = self.sheet()["branchbookPalette"]
-            .as_u64()
-            .unwrap_or(0)
-            .min(3) as usize;
+        self.canvas.palette = crate::palettes::index(self.sheet()).unwrap_or(0);
     }
     #[allow(dead_code)]
     pub fn layout(&mut self, k: usize) {
@@ -2461,7 +2460,7 @@ impl Editor {
         if self.confirm() {
             self.reset(Document::blank(), None);
             self.canvas.layout = self.default_layout;
-            self.canvas.palette = self.default_palette;
+            self.use_default_palette(self.default_palette);
         }
     }
     pub fn save(&mut self, as_copy: bool) {
@@ -2576,8 +2575,36 @@ impl Editor {
         self.selection_anchor = None;
         self.rel = None;
     }
+    fn copy_selection(&mut self, ctx: &egui::Context, is_cut: bool) {
+        let id = self.selected.clone();
+        let targets: Vec<(Path, String)> = if self.selection.len() > 1 {
+            self.topmost_selection(&self.selection.clone(), false)
+        } else if let Some(p) = self.path_to(&id) {
+            if is_cut && !self.removable(&id) {
+                return;
+            }
+            vec![(p, id.clone())]
+        } else {
+            vec![]
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let nodes: Vec<Value> = targets.iter().map(|(p, _)| at(self.root(), p).clone()).collect();
+        let text_out = nodes.iter().map(|n| text(n, "title")).collect::<Vec<_>>().join("\n");
+        let cut_ids: Vec<String> = targets.into_iter().map(|(_, tid)| tid).collect();
+        self.clipboard = Some((text_out.clone(), nodes));
+        ctx.copy_text(text_out);
+        if is_cut {
+            self.delete_selection(cut_ids);
+        }
+    }
+
     pub fn keys(&mut self, ctx: &egui::Context) {
         use egui::{Event, ImeEvent};
+        use crate::shortcuts::{Bindings, Chord, Command as C, Scope};
+        if self.pitch.active { return; }
+        let bindings = Bindings::current(ctx);
         if !matches!(self.zone_tool, zones::Tool::Idle) {
             if self.outline || (self.zone_active() && ctx.input_mut(|i|i.consume_key(egui::Modifiers::NONE, Key::Escape))) {
                 self.zone_tool = Default::default();
@@ -2587,7 +2614,15 @@ impl Editor {
         if self.edit.is_none() {
             self.canvas.release_title_focus(ctx);
         }
-        let events = ctx.input(|i| i.events.clone());
+        let (mut events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        // egui-winit reports even Ctrl+Alt+C/V as clipboard events.
+        let paste_requested = std::mem::take(&mut self.paste_requested);
+        if self.edit.is_none() && !ctx.wants_keyboard_input() && mods.command && mods.alt && !paste_requested {
+            for event in &mut events {
+                let key = match event { Event::Copy => Key::C, Event::Paste(_) => Key::V, _ => continue };
+                *event = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods };
+            }
+        }
         let title_input = !self.outline && (self.edit.is_some() || !ctx.wants_keyboard_input());
         // A backend may deliver the physical confirmation key on either side of Commit.
         let candidate_frame = title_input && (self.canvas.title_composing || events.iter().any(|e|
@@ -2605,7 +2640,7 @@ impl Editor {
             self.canvas.title_composing = false;
         }
         let mut used = vec![false; events.len()];
-        let mut paired = None;
+        let mut paired: Option<&str> = None;
         for (index, ev) in events.iter().enumerate() {
             if let Some(text) = paired.take() {
                 if matches!(ev,Event::Text(s) if s==text) {
@@ -2628,132 +2663,147 @@ impl Editor {
                         if k == Key::Space { paired = Some(" "); }
                         continue;
                     }
-                    match (k, m.command, m.alt, m.shift) {
-                        (Key::S, true, false, shift) if self.edit.is_some() && !self.outline => {
-                            self.canvas.save_after_edit = Some(shift);
+                    if k == Key::Escape && *m == egui::Modifiers::NONE && self.edit.is_none() {
+                        self.pick_single();
+                        self.canvas.cancel_drag();
+                        self.panel = Panel::None;
+                        self.left = LeftPanel::Closed;
+                        self.rel = None;
+                        self.message.clear();
+                        self.focus = false;
+                        self.zen_started = None;
+                        self.gantt = false;
+                    } else {
+                        let chord = Chord::new(k,*m);
+                        let Some(cmd) = bindings.resolve(Scope::Canvas, chord) else {continue};
+                        if *repeat && matches!(cmd,C::Sibling|C::Before|C::Child|C::Parent|C::Edit) {
+                            used[index] = true;
+                            continue;
                         }
-                        (Key::S, true, false, shift) => self.save(shift),
-                        (Key::O, true, false, false) => self.open(),
-                        (Key::N, true, false, false) => self.new_doc(),
-                        (Key::F, true, false, false) => self.toggle_search(),
-                        (Key::Escape, false, false, false) if self.edit.is_none() => {
-                            self.pick_single();
-                            self.canvas.cancel_drag();
-                            self.panel = Panel::None;
-                            self.left = LeftPanel::Closed;
-                            self.rel = None;
-                            self.message.clear();
-                            self.focus = false;
-                            self.zen_started = None;
-                            self.gantt = false;
+                        if busy && (!chord.safe_in_input() || !matches!(cmd,C::Save|C::SaveAs|C::Open|C::New|C::Search)) {
+                            continue;
                         }
-                        (Key::Enter | Key::Tab, false, false, _) if *repeat && (self.edit.is_some() || !busy) => {},
-                        _ if busy => continue,
-                        (Key::OpenBracket | Key::OpenCurlyBracket | Key::CloseBracket | Key::CloseCurlyBracket, true, false, true) => {
-                            let count = self.doc.sheets.len();
-                            if count > 1 {
-                                let step = if matches!(k, Key::OpenBracket | Key::OpenCurlyBracket) { count - 1 } else { 1 };
-                                self.activate_sheet((self.index + step) % count);
+                        if !m.command {
+                            if let Some(Event::Text(s)) = events.get(index + 1) {
+                                if s.chars().count() == 1 && (k == Key::Space || k.symbol_or_name().chars().count() == 1) {
+                                    paired = Some(s.as_str());
+                                }
                             }
                         }
-                        (Key::Z, true, false, shift) => self.history(!shift),
-                        (Key::Tab | Key::Insert, false, false, false) => {
-                            self.apply(Action::Child(id))
-                        }
-                        (Key::Enter, true, false, false) => self.insert(id, 2),
-                        (Key::Enter, false, false, true) => self.insert(id, -1),
-                        (Key::Enter, false, false, false) => self.apply(Action::Sibling(id)),
-                        (Key::Space | Key::F2, false, false, false) => {
-                            self.start_edit();
-                            if k == Key::Space {
-                                paired = Some(" ");
+                        match cmd {
+                            C::Save | C::SaveAs if self.edit.is_some() && !self.outline => {
+                                self.canvas.save_after_edit = Some(cmd == C::SaveAs);
                             }
-                        }
-                         (Key::Backspace | Key::Delete, false, false, false) => {
-                             self.apply(if self.selection.len() > 1 { Action::DeleteMany(self.selection.clone()) } else { Action::Delete(id) })
-                         }
-                        (
-                            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
-                            false,
-                            false,
-                            false,
-                         ) => self.nav(k),
-                         (
-                             Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
-                             false,
-                             false,
-                             true,
-                         ) => self.extend_navigation(k),
-                        (Key::ArrowUp|Key::ArrowDown,false,true,false) => {
-                            let scoped=self.scoped_sheet();
-                            if let Some(action)=self.canvas.reorder_step(scoped.as_ref().unwrap_or(self.sheet()),&id,k) {
-                                self.apply(action);self.canvas.reveal_next(&id);
+                            C::Save | C::SaveAs => self.save(cmd == C::SaveAs),
+                            C::Open => self.open(),
+                            C::New => self.new_doc(),
+                            C::Search => self.toggle_search(),
+                            C::PrevSheet | C::NextSheet => {
+                                let count = self.doc.sheets.len();
+                                if count > 1 {
+                                    let step = if cmd == C::PrevSheet { count - 1 } else { 1 };
+                                    self.activate_sheet((self.index + step) % count);
+                                }
                             }
-                        }
-                        (Key::ArrowLeft|Key::ArrowRight,false,true,false) => {
-                            let scoped=self.scoped_sheet();
-                            if let Some((anchor,after))=self.canvas.sibling_in_direction(scoped.as_ref().unwrap_or(self.sheet()),&id,k) {
-                                self.apply(Action::Beside(id.clone(),anchor,after));self.canvas.reveal_next(&id);
+                            C::Undo | C::Redo => self.history(cmd == C::Undo),
+                            C::Child => self.apply(Action::Child(id)),
+                            C::Parent => self.insert(id, 2),
+                            C::Before => self.insert(id, -1),
+                            C::Sibling => self.apply(Action::Sibling(id)),
+                            C::Edit => self.start_edit(),
+                            C::Delete => self.apply(if self.selection.len() > 1 { Action::DeleteMany(self.selection.clone()) } else { Action::Delete(id) }),
+                            C::Up | C::Down | C::Left | C::Right => self.nav(cmd.direction()),
+                            C::ExtendUp | C::ExtendDown | C::ExtendLeft | C::ExtendRight => self.extend_navigation(cmd.direction()),
+                            C::MoveUp | C::MoveDown => {
+                                let scoped = self.scoped_sheet();
+                                if let Some(action) = self.canvas.reorder_step(scoped.as_ref().unwrap_or(self.sheet()), &id, cmd.direction()) {
+                                    self.apply(action);
+                                    self.canvas.reveal_next(&id);
+                                }
                             }
-                        }
-                         (Key::Slash, true, alt, false) => {
-                             if self.selection.len() > 1 { self.fold_selection(&self.selection.clone(), alt); }
-                             else { self.fold(&id, alt); }
-                         }
-                        (digit, true, true, false) if matches!(digit, Key::Num1 | Key::Num2 | Key::Num3 | Key::Num4 | Key::Num5 | Key::Num6 | Key::Num7 | Key::Num8 | Key::Num9) => {
-                            self.fold_to_level(1 + digit as usize - Key::Num1 as usize);
-                        }
-                        (Key::Semicolon, true, false, false) => {
-                            self.pick_single();
-                            if self.scope.is_some() {
-                                self.scope = None;
-                            } else if id != root_id(self.sheet()) {
-                                self.scope = Some(id);
+                            C::MoveLeft | C::MoveRight => {
+                                let scoped = self.scoped_sheet();
+                                if let Some((anchor,after)) = self.canvas.sibling_in_direction(scoped.as_ref().unwrap_or(self.sheet()), &id, cmd.direction()) {
+                                    self.apply(Action::Beside(id.clone(),anchor,after));
+                                    self.canvas.reveal_next(&id);
+                                }
                             }
-                            self.canvas.fit();
-                        }
-                        (Key::Equals | Key::Plus, true, false, _) => self.zoom_step(true),
-                        (Key::Minus, true, false, false) => self.zoom_step(false),
-                        (Key::Num0, true, false, false) => self.set_zoom(1.),
-                        (Key::B | Key::I | Key::U, true, false, false)
-                        | (Key::Period | Key::Comma, true, false, true) => self.format_key(k),
-                        (Key::C, true, true, false) => {
-                            self.style_clipboard = Some(self.node()["style"]["properties"].clone())
-                        }
-                        (Key::V, true, true, false) => {
-                            if let Some(props) = self.style_clipboard.clone() {
-                                self.set_properties(props);
+                            C::Fold | C::FoldAll => {
+                                if self.selection.len()>1 { self.fold_selection(&self.selection.clone(),cmd==C::FoldAll); }
+                                else { self.fold(&id,cmd==C::FoldAll); }
                             }
+                            C::Level1 | C::Level2 | C::Level3 | C::Level4 | C::Level5 | C::Level6 | C::Level7 | C::Level8 | C::Level9 => {
+                                self.fold_to_level(1 + cmd as usize - C::Level1 as usize);
+                            }
+                            C::FocusBranch => {
+                                self.pick_single();
+                                if self.scope.is_some() { self.scope = None; }
+                                else if id != root_id(self.sheet()) { self.scope = Some(id); }
+                                self.canvas.fit();
+                            }
+                            C::ZoomIn | C::ZoomOut => self.zoom_step(cmd==C::ZoomIn),
+                            C::ActualSize => self.set_zoom(1.),
+                            C::Fit => { self.outline = false; self.canvas.fit(); }
+                            C::Bold => self.format_key(Key::B),
+                            C::Italic => self.format_key(Key::I),
+                            C::Underline => self.format_key(Key::U),
+                            C::Bigger | C::Smaller => self.resize_titles(cmd==C::Bigger),
+                            C::CopyStyle => self.style_clipboard = Some(self.node()["style"]["properties"].clone()),
+                            C::PasteStyle => if let Some(props) = self.style_clipboard.clone() { self.set_properties(props); },
+                            C::ResetStyle => self.set_properties(Value::Null),
+                            C::Cut | C::Copy => self.copy_selection(ctx, cmd==C::Cut),
+                            C::Paste => {
+                                self.paste_requested = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                            }
+                            C::AddSheet => self.add_sheet(),
+                            C::Floating => {
+                                let n = self.root()["children"]["detached"].as_array().map_or(0, Vec::len);
+                                self.apply(Action::Float(0., 155. + n as f32 * 58.));
+                            }
+                            C::Callout => self.apply(Action::AddCallout(id)),
+                            C::Relation => self.relation(),
+                            C::Summary => self.structure("summary"),
+                            C::Boundary => self.structure("boundary"),
+                            C::Zone if self.can_begin_zone() => self.begin_zone(),
+                            C::Label => self.field("标签"),
+                            C::Task => self.open_task(),
+                            C::Image => self.insert_local_image(),
+                            C::Attachment => self.attach_file(),
+                            C::Link => self.field("超链接"),
+                            C::Formula => self.field("公式"),
+                            C::Notes => self.field("备注"),
+                            C::Format | C::Markers => {
+                                let panel = if cmd==C::Format {Panel::Format} else {Panel::Markers};
+                                self.panel = if self.panel==panel {Panel::None} else {panel};
+                                if cmd==C::Markers {self.marker_tab=0;}
+                            }
+                            C::Focus => {
+                                self.focus = !self.focus;
+                                self.zen_started = self.focus.then(std::time::Instant::now);
+                            }
+                            C::Map | C::Outline | C::Gantt | C::Slides => {
+                                self.gantt = cmd==C::Gantt;
+                                self.outline = cmd==C::Outline;
+                                if self.panel==Panel::Slide { self.panel=Panel::None; }
+                                else if cmd==C::Slides { self.panel=Panel::Slide; }
+                            }
+                            _ => continue,
                         }
-                        (Key::Num0, true, true, false) => self.set_properties(Value::Null),
-                        _ => continue,
                     }
                 }
                 Event::Copy | Event::Cut if !busy => {
                     let is_cut = matches!(ev, Event::Cut);
-                    let targets: Vec<(Path, String)> = if self.selection.len() > 1 {
-                        self.topmost_selection(&self.selection.clone(), false)
-                    } else if let Some(p) = self.path_to(&id) {
-                        if is_cut && !self.removable(&id) {
-                            continue;
-                        }
-                        vec![(p, id.clone())]
-                    } else {
-                        vec![]
-                    };
-                    if targets.is_empty() {
-                        continue;
-                    }
-                    let nodes: Vec<Value> = targets.iter().map(|(p, _)| at(self.root(), p).clone()).collect();
-                    let text_out = nodes.iter().map(|n| text(n, "title")).collect::<Vec<_>>().join("\n");
-                    let cut_ids: Vec<String> = targets.into_iter().map(|(_, tid)| tid).collect();
-                    self.clipboard = Some((text_out.clone(), nodes));
-                    ctx.copy_text(text_out);
-                    if is_cut {
-                        self.delete_selection(cut_ids);
+                    let key = if is_cut { Key::X } else { Key::C };
+                    if !mods.command || bindings.resolve(Scope::Canvas, Chord::new(key,egui::Modifiers::COMMAND)).is_some() {
+                        self.copy_selection(ctx,is_cut);
                     }
                 }
-                Event::Paste(s) if !busy => self.paste(s),
+                Event::Paste(s) if !busy => {
+                    if paste_requested || !mods.command || bindings.resolve(Scope::Canvas, Chord::new(Key::V,egui::Modifiers::COMMAND))==Some(C::Paste) {
+                        self.paste(s);
+                    }
+                }
                 Event::Text(s) | Event::Ime(ImeEvent::Commit(s)) if !busy && !s.trim().is_empty() => {
                     self.pick_single();
                     self.edit = Some(s.clone());

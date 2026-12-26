@@ -14,12 +14,14 @@ mod macos_window;
 mod math;
 mod md_sync;
 mod outliner;
+mod palettes;
 mod paths;
 mod pdf_export;
 mod pitch;
 mod recovery;
 mod rich_text;
 mod settings;
+mod shortcuts;
 mod structures;
 mod templates;
 mod window_chrome;
@@ -49,6 +51,8 @@ fn main() -> eframe::Result<()> {
         }
         else { document = Some(PathBuf::from(arg)); }
     }
+    // Parse installed font metadata in parallel with initial window creation.
+    let _ = std::thread::Builder::new().name("font-catalog".into()).spawn(|| { fonts::catalog(); });
     let library = library::Library::default();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(size.unwrap_or(if document.is_some(){[1180.,760.]}else{[1024.,768.]}))
@@ -76,7 +80,11 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_active(false);
         #[cfg(windows)] { viewport = viewport.with_window_level(egui::WindowLevel::AlwaysOnBottom); }
     }
-    let mut options = eframe::NativeOptions { viewport, ..Default::default() };
+    let mut options = eframe::NativeOptions {
+        viewport,
+        persistence_path: paths::settings_file().map(|p|p.with_file_name("window.ron")),
+        ..Default::default()
+    };
     #[cfg(target_os="macos")]
     if shot.is_some() {
         options.event_loop_builder=Some(Box::new(|b| {use winit::platform::macos::EventLoopBuilderExtMacOS; b.with_activate_ignoring_other_apps(false);}));

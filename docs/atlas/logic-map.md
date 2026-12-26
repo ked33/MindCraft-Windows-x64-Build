@@ -11,7 +11,15 @@
    - `CentralPanel` (`gantt::show`, `outliner::show`, or `show_zone_map`).
 4. `SettingsModal::show` renders in `Order::Foreground` above either Home or Editor.
 
+## Shortcuts and document palettes
+
+- The catalog in `shortcuts.rs` drives settings, menu hints and key dispatch. Global commands share the canvas and title contexts. The pitch player handles its own bindings. The foreground settings dialog captures input before the application processes it. Binding changes take effect on the next frame and only overrides are stored.
+- `palettes.rs` preserves palette IDs 0–3, adds ramo IDs 4–19 and Nord, One Dark and One Dark Pro at 20–22. Choosing a scheme writes the XMind color properties and `branchbookPalette` in one undo step. Explicit topic overrides take precedence.
+
 ## Windows controls and local canvas views
+- `paths.rs` anchors `config/settings.json` and `data/` to the executable. The latter contains `library.json`, `canvas-views/`, `markers/` and `recovery/`. Paths inside the installation tree are stored relative to its root. A portable copy never moves a previous profile.
+- The document menu shows the first 20 non-removed library paths. `Workspace::open_recent` validates the document before replacing the current editor or appending a foreground or background tab.
+
 - Windows starts with native decorations hidden by default. The General settings switch persists `hideWindowsTitleBar` and applies it immediately. `window_chrome.rs` places window controls inside the existing toolbars. `Workspace` checks every unsaved tab before closing and clears only matching recovery snapshots after confirmation.
 - A primary click on a canvas topic emits `ShowTopicFormat`. Background clicks keep the inspector open on the canvas tab. Dragging or selecting from the outliner does not open the inspector.
 - `canvas_views.rs` stores the active sheet, inspector tab and per-sheet pan/zoom under the local `canvas-views/` directory. The writer coalesces updates at 125 ms intervals, syncs a temporary file and replaces the previous file. A forced exit can lose the last pending update. Untitled documents gain a persistent view when first saved or snapshotted. Screenshot runs and branch-only views bypass recording.
@@ -48,11 +56,9 @@
 
 ## Font Catalog
 
-- `fonts.rs` is the single source of truth for typefaces. `system_font_index()` indexes `/System/Library/Fonts` (depth 2), `/Library/Fonts`, `~/Library/Fonts`, `/usr/share/fonts`, `C:/Windows/Fonts` and the downloadable `com_apple_MobileAsset_Font*` assets; `catalog()` then resolves about 40 curated families (`中文字体`, `无衬线`, `衬线`, `手写与展示`, `等宽代码`) by file name, appends up to 64 user-installed faces, and skips non-text fonts (`LastResort`, `Braille`, `Apple Symbols`, emoji, STIX subsets).
-- `ensure_family(ctx, family)` resolves a document value (`fo:font-family`, `cjk-font-family`) to an `egui::FontFamily::Name`. The first call validates the bytes in a throwaway `egui::Context` (a `catch_unwind` render probe), stores them in a `Mutex<FontRegistry>`, and rebuilds the font definitions — so it returns `None` for exactly one frame and `Some` from the next one onward; `""`, `NeverMind` and `sans-serif` map to the built-in proportional family, `monospace` to `FontFamily::Monospace`.
-- `rebuild_fonts` always starts from `interface::font_definitions()` and appends each loaded family as `custom:<family>` chained *before* the default proportional stack, so CSCJK fallbacks, `symbols` (`⇧⌥⌘`) and `lucide` icons survive every switch; `apply_global_system_font` / `reset_global_system_font` push the `系统字体` override into the same registry.
-- `canvas.rs` stores `Node::font_family` from `Style::text("fo:font-family")` (and `Map::cjk_font` from `cjk-font-family`) and builds its `LayoutJob` with `FontId::new(size, family)`; the CJK override splits runs by codepoint range exactly as the old `Songti SC` special case did.
-- The `样式 → 文本 → 字体` menu and the `画布` tab's `全局字体` / `中日韩字体` / `系统字体` pickers all read `fonts::catalog()` (grouped with separators, `fonts::display_label` for the closed state); picking a face writes the same document keys the renderer already read.
+- `fonts.rs` reads installed fonts from platform and user directories, including Windows per-user fonts. It resolves family names and collection face indices from OpenType metadata and checks character coverage to group CJK fonts in the shared searchable picker.
+- `sync_ui_font` applies `uiFont` to the current context's proportional UI stack. A separate document fallback keeps map typography independent. The sheet-level `mindcraftSystemFont` supplies a fallback for topics without an explicit family, and `cjk-font-family` selects the CJK runs.
+- `ensure_family` validates a face on demand, retains icon and symbol fallbacks, increments the context-local font generation and waits until the updated definitions become available before using a named family.
 
 ## Branch Styling
 - `line-class` (short code after the last `.`): `curve` / `straight` / `elbow` (midpoint rail) / `roundedElbow` / `bracket`. `bracket` uses `branch_rail(a.x, b.x, side, z) = a.x + side*min(16z, span/2)`, so every sibling of one parent draws the same upright and the group reads as a single bracket. Classic documents keep `roundedElbow` when the value is empty and the parent is not the root.

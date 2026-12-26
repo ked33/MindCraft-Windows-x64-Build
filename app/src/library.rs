@@ -97,6 +97,7 @@ struct Entry { path: PathBuf, favorite: bool, removed: bool }
 pub struct Library {
     entries: Vec<Entry>,
     store: Option<PathBuf>,
+    config: Option<PathBuf>,
     page: Page,
     demo_star: bool,
     starred_templates: BTreeSet<String>,
@@ -122,18 +123,60 @@ fn store_path() -> Option<PathBuf> {
     crate::paths::data_dir().map(|dir| dir.join("library.json"))
 }
 
-impl Default for Library { fn default() -> Self { Self::load(store_path()) } }
+impl Default for Library {
+    fn default() -> Self {
+        if cfg!(test) { return Self::load_with_config(None,None); }
+        let config = crate::paths::settings_file();
+        let mut lib = Self::load_with_config(store_path(), config);
+        // Materialize both directories on the first run, never fall back to a profile.
+        let initialized = (|| -> io::Result<()> {
+            let data = lib.store.as_deref().and_then(Path::parent).ok_or(io::ErrorKind::NotFound)?;
+            fs::create_dir_all(data)?;
+            let cfg = lib.config.as_deref().ok_or(io::ErrorKind::NotFound)?;
+            if !cfg.try_exists()? { write_json(cfg, &lib.settings.to_json())?; }
+            Ok(())
+        })();
+        if initialized.is_err() {
+            lib.warning=Some("无法创建便携数据目录，请检查程序目录权限");
+        }
+        lib
+    }
+}
+
+fn read_json(path: Option<&Path>) -> Option<Value> {
+    let f = fs::File::open(path?).ok()?;
+    if f.metadata().ok()?.len() > 256 * 1024 { return None; }
+    serde_json::from_reader(f.take(256 * 1024)).ok()
+}
+
+fn write_json(path: &Path, value: &Value) -> io::Result<()> {
+    fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(&serde_json::to_vec(value)?)?;
+    drop(f);
+    fs::rename(tmp, path)
+}
 
 impl Library {
+    #[cfg(test)]
     fn load(store: Option<PathBuf>) -> Self {
-        let saved = store.as_ref().and_then(|p| fs::File::open(p).ok()).and_then(|f| {
-            if f.metadata().ok()?.len() > 256 * 1024 { return None; }
-            serde_json::from_reader::<_, Value>(f.take(256 * 1024)).ok()
-        }).unwrap_or_default();
+        let config = store.as_ref().map(|p| p.with_file_name("settings.json"));
+        Self::load_with_config(store, config)
+    }
+
+    fn load_with_config(store: Option<PathBuf>, config: Option<PathBuf>) -> Self {
+        let saved = read_json(store.as_deref()).unwrap_or_default();
+        let settings = read_json(config.as_deref()).filter(Value::is_object)
+            .map(|cfg| AppSettings::from_json(&json!({"settings":cfg})))
+            .unwrap_or_else(|| AppSettings::from_json(&saved));
         let mut entries = Vec::<Entry>::new();
         if let Some(items) = saved["files"].as_array() {
             for item in items.iter().take(MAX_FILES) {
-                let Some(path) = item["path"].as_str().map(PathBuf::from) else { continue; };
+                let Some(path) = item["path"].as_str().and_then(crate::paths::resolve) else { continue; };
                 if path.is_absolute() && !entries.iter().any(|e| e.path == path) {
                     entries.push(Entry { path, favorite: item["favorite"].as_bool() == Some(true), removed:item["removed"].as_bool()==Some(true) });
                 }
@@ -148,7 +191,7 @@ impl Library {
         let mut mounted_folders = Vec::new();
         if let Some(dirs) = saved["folders"].as_array() {
             for d in dirs {
-                if let Some(p) = d.as_str().map(PathBuf::from) {
+                if let Some(p) = d.as_str().and_then(crate::paths::resolve) {
                     if p.is_absolute() && !mounted_folders.contains(&p) {
                         mounted_folders.push(p);
                     }
@@ -163,7 +206,8 @@ impl Library {
             template_cat: Category::All,
             page: Page::Recent,
             expanded: true,
-            settings: AppSettings::from_json(&saved),
+            settings,
+            config,
             selected: None,
             searching: false,
             focus_search: false,
@@ -191,26 +235,25 @@ impl Library {
     pub fn persist(&mut self) {
         let result = (|| -> io::Result<()> {
             let path = self.store.as_ref().ok_or(io::ErrorKind::NotFound)?;
-            fs::create_dir_all(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-            let mut opts = fs::OpenOptions::new(); opts.write(true).create(true).truncate(true);
-            #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
-            let files: Vec<_> = self.entries.iter().map(|e| json!({"path": e.path, "favorite": e.favorite,"removed":e.removed})).collect();
-            let fav_tpls: Vec<_> = self.starred_templates.iter().cloned().collect();
-            let folders: Vec<_> = self.mounted_folders.iter().collect();
-            let mut f = opts.open(&tmp)?;
-            f.write_all(&serde_json::to_vec(&json!({
-                "version": 1,
-                "demoFavorite": self.demo_star,
-                "favoriteTemplates": fav_tpls,
-                "folders": folders,
-                "showPreviews": self.settings.show_previews,
-                "settings": self.settings.to_json(),
-                "files": files
-            }))?)?;
-            drop(f); fs::rename(tmp, path)
+            let config = self.config.as_ref().ok_or(io::ErrorKind::NotFound)?;
+            let settings = self.settings.to_json();
+            if read_json(Some(config)).as_ref() != Some(&settings) {
+                write_json(config, &settings)?;
+            }
+            let files: Vec<_> = self.entries.iter().map(|e| json!({
+                "path":crate::paths::stored(&e.path), "favorite":e.favorite, "removed":e.removed
+            })).collect();
+            let folders: Vec<_> = self.mounted_folders.iter().map(|p| crate::paths::stored(p)).collect();
+            write_json(path, &json!({
+                "version": 2, "demoFavorite":self.demo_star, "favoriteTemplates":self.starred_templates,
+                "folders":folders, "files":files
+            }))
         })();
-        self.warning = result.err().map(|_| "无法保存本地资料库");
+        self.warning = result.err().map(|_| "无法写入程序目录下的 data 或 config，请检查目录权限");
+    }
+
+    pub fn recent_paths(&self) -> Vec<PathBuf> {
+        self.entries.iter().filter(|e| !e.removed).take(20).map(|e|e.path.clone()).collect()
     }
 
     /// Call after a successful open or save, with the actual local document path.
@@ -465,7 +508,7 @@ impl Library {
         let dark = settings::resolve_dark(self.settings.theme, ctx);
         let pal = LibraryPalette::new(dark);
         let mut choice = None;
-        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) { self.searching = true; self.focus_search = true; }
+        if self.settings.shortcuts.take(ctx, crate::shortcuts::Command::Search) { self.searching = true; self.focus_search = true; }
         if self.searching && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) { self.searching = false; self.query.clear(); }
         CentralPanel::default().frame(Frame::new().fill(pal.bg)).show(ctx, |ui| {
             let bounds = ui.max_rect(); let side_w = 228.;
@@ -945,6 +988,30 @@ mod tests {
         }, |ctx| { lib.show(ctx, false); });
         let dark_pal = LibraryPalette::new(true);
         assert!(dark_out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == dark_pal.bg)));
+    }
+
+    #[test]
+    fn portable_settings_are_separate_and_recent_menu_is_bounded() {
+        let dir=std::env::temp_dir().join(format!("mindcraft-preferences-{}",std::process::id()));
+        let library=dir.join("data/library.json");
+        let settings=dir.join("config/settings.json");
+        let load=||Library::load_with_config(Some(library.clone()),Some(settings.clone()));
+        let mut lib=load();
+        lib.settings.ui_font="Microsoft YaHei".into();
+        lib.settings.default_palette=crate::palettes::COUNT-1;
+        lib.settings.shortcuts=crate::shortcuts::Bindings::from_json(&json!({"Child":{"key":"F7","modifiers":0}}));
+        lib.entries=(0..25).map(|i|Entry{path:dir.join(format!("{i}.xmind")),favorite:false,removed:i==1}).collect();
+        lib.persist();
+        assert!(lib.warning.is_none());
+        assert!(read_json(Some(&library)).unwrap().get("settings").is_none());
+        assert_eq!(read_json(Some(&settings)).unwrap()["shortcuts"]["Child"]["key"],"F7");
+        let loaded=load();
+        assert_eq!(lib.settings,loaded.settings);
+        let list=loaded.recent_paths();
+        assert_eq!(list.len(),20);
+        assert_eq!(list[1],dir.join("2.xmind"));
+        assert_eq!(list[19],dir.join("20.xmind"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

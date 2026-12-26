@@ -58,7 +58,7 @@ fn cache_file(source: &Path) -> Option<PathBuf> {
     }
     let path = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
     // Stable FNV-1a filename across launches, even when two maps share a basename.
-    let hash = path.to_str()?.bytes().fold(0xcbf29ce484222325_u64, |h, byte| {
+    let hash = crate::paths::stored(&path).to_str()?.bytes().fold(0xcbf29ce484222325_u64, |h, byte| {
         (h ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
     Some(crate::paths::subdir("canvas-views")?.join(format!("{hash:016x}.json")))

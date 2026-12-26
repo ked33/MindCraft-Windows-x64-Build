@@ -14,6 +14,7 @@ pub struct FontEntry {
     pub label: String,
     pub family: String,
     pub path: PathBuf,
+    pub index: u32,
     pub cjk: bool,
     pub group: &'static str,
 }
@@ -22,7 +23,6 @@ pub struct FontEntry {
 struct FontRegistry {
     loaded: HashMap<String, Arc<FontData>>,
     failed: BTreeSet<String>,
-    global_override: Option<(String, Arc<FontData>)>,
 }
 
 fn registry() -> &'static Mutex<FontRegistry> {
@@ -41,7 +41,7 @@ fn index_dir(dir: &Path, depth: u8, map: &mut HashMap<String, PathBuf>) {
             continue;
         }
         let Some(ext) = p.extension().and_then(|s| s.to_str()) else { continue };
-        if !matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc") {
+        if !matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc") {
             continue;
         }
         if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
@@ -56,10 +56,18 @@ fn system_font_index() -> HashMap<String, PathBuf> {
         PathBuf::from("/System/Library/Fonts"),
         PathBuf::from("/Library/Fonts"),
         PathBuf::from("/usr/share/fonts"),
-        PathBuf::from("C:/Windows/Fonts"),
+        PathBuf::from("/usr/local/share/fonts"),
     ];
     if let Some(h) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(h).join("Library/Fonts"));
+        dirs.push(PathBuf::from(&h).join("Library/Fonts"));
+        dirs.push(PathBuf::from(&h).join(".local/share/fonts"));
+        dirs.push(PathBuf::from(h).join(".fonts"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(PathBuf::from(local).join("Microsoft/Windows/Fonts"));
+    }
+    if cfg!(windows) {
+        dirs.push(PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| "C:/Windows".into())).join("Fonts"));
     }
     for dir in dirs {
         index_dir(&dir, 2, &mut map);
@@ -94,22 +102,70 @@ fn is_non_text_font(stem: &str) -> bool {
         || lower.contains("ornaments")
 }
 
+const MAX_FONT_BYTES: u64 = 128 * 1024 * 1024;
+
+// Parse the name table rather than exposing Windows filenames such as msyh.
+// ttf-parser is built without its optional std conversion helpers.
+fn family_names(face: &ttf_parser::Face<'_>) -> Option<(String, String)> {
+    let mut localized = None;
+    let mut latin = None;
+    let mut fallback = None;
+    for record in face.names() {
+        if record.name_id != ttf_parser::name_id::FAMILY || !record.is_unicode() {continue;}
+        let units: Vec<u16> = record.name.chunks_exact(2).map(|b|u16::from_be_bytes([b[0],b[1]])).collect();
+        let Ok(name) = String::from_utf16(&units) else {continue};
+        if name.trim().is_empty() || name.starts_with('@') {continue;}
+        match record.language_id {
+            0x0804 => localized=Some(name),
+            0x0404 if localized.is_none() => localized=Some(name),
+            0x0409 => latin=Some(name),
+            _ => {fallback.get_or_insert(name);}
+        }
+    }
+    let family=latin.or_else(|| localized.clone()).or(fallback)?;
+    Some((localized.unwrap_or_else(||family.clone()),family))
+}
+
+fn other_fonts(index: &HashMap<String,PathBuf>, seen: &BTreeSet<String>) -> Vec<FontEntry> {
+    let mut families = std::collections::BTreeMap::<String,(u8,FontEntry)>::new();
+    let mut paths:Vec<_> = index.values().collect();
+    paths.sort();
+    for path in paths {
+        if path.file_stem().and_then(|s|s.to_str()).is_some_and(is_non_text_font)
+            || !path.metadata().is_ok_and(|m|m.len()<=MAX_FONT_BYTES) {continue;}
+        let Ok(data) = std::fs::read(path) else {continue};
+        for index in 0..ttf_parser::fonts_in_collection(&data).unwrap_or(1) {
+            let Ok(face)=ttf_parser::Face::parse(&data,index) else {continue};
+            let Some((label,family))=family_names(&face) else {continue};
+            let key = family.to_lowercase();
+            if seen.contains(&key) || is_non_text_font(&key) {continue;}
+            let cjk = ['中','国','漢','あ','한'].iter().any(|&c|face.glyph_index(c).is_some());
+            if !cjk && !['A','a','0','А','א','ا','अ','ก'].iter().any(|&c|face.glyph_index(c).is_some()) {continue;}
+            let rank = if face.is_regular() && !face.is_bold() {0} else if !face.is_italic() {1} else {2};
+            if families.get(&key).is_some_and(|(best,_)| *best <= rank) {continue;}
+            families.insert(key,(rank,FontEntry {label,family,path:path.clone(),index,cjk,group:"用户字体"}));
+        }
+    }
+    let mut entries: Vec<_> = families.into_values().map(|(_,entry)|entry).collect();
+    entries.sort_by(|a,b| b.cjk.cmp(&a.cjk).then_with(||a.label.cmp(&b.label)));
+    entries
+}
+
 pub fn catalog() -> &'static [FontEntry] {
     static CATALOG: OnceLock<Vec<FontEntry>> = OnceLock::new();
     CATALOG.get_or_init(|| {
         let index = system_font_index();
         let mut out = Vec::new();
-        let mut seen_paths = BTreeSet::new();
         let mut seen_families = BTreeSet::new();
 
         let curated: &[(&str, &str, &str, bool, &[&str])] = &[
             // 中文字体
-            ("苹方", "PingFang SC", "中文字体", true, &["PingFang.ttc", "msyh.ttc", "NotoSansCJK-Regular.ttc"]),
+            ("苹方", "PingFang SC", "中文字体", true, &["PingFang.ttc"]),
             ("冬青黑体", "Hiragino Sans GB", "中文字体", true, &["Hiragino Sans GB.ttc"]),
-            ("华文黑体", "Heiti SC", "中文字体", true, &["STHeiti Medium.ttc", "STHEITI.ttf", "simhei.ttf"]),
+            ("华文黑体", "Heiti SC", "中文字体", true, &["STHeiti Medium.ttc", "STHEITI.ttf"]),
             ("华文细黑", "Heiti Light", "中文字体", true, &["STHeiti Light.ttc"]),
-            ("宋体", "Songti SC", "中文字体", true, &["Songti.ttc", "simsun.ttc", "NotoSerifCJK-Regular.ttc"]),
-            ("楷体", "Kaiti SC", "中文字体", true, &["Kaiti.ttc", "simkai.ttf"]),
+            ("宋体", "Songti SC", "中文字体", true, &["Songti.ttc"]),
+            ("楷体", "Kaiti SC", "中文字体", true, &["Kaiti.ttc"]),
             ("圆体", "Yuanti SC", "中文字体", true, &["Yuanti.ttc", "ヒラギノ丸ゴ ProN W4.ttc"]),
             ("明朝体", "Hiragino Mincho", "中文字体", true, &["ヒラギノ明朝 ProN.ttc"]),
             // 无衬线
@@ -152,12 +208,12 @@ pub fn catalog() -> &'static [FontEntry] {
         for &(label, family, group, cjk, files) in curated {
             for &file in files {
                 if let Some(path) = index.get(&file.to_ascii_lowercase()) {
-                    seen_paths.insert(path.clone());
                     seen_families.insert(family.to_ascii_lowercase());
                     out.push(FontEntry {
                         label: label.to_owned(),
                         family: family.to_owned(),
                         path: path.clone(),
+                        index: 0,
                         cjk,
                         group,
                     });
@@ -166,44 +222,12 @@ pub fn catalog() -> &'static [FontEntry] {
             }
         }
 
-        // User-installed fonts from /Library/Fonts and ~/Library/Fonts
-        let mut user_dirs = vec![PathBuf::from("/Library/Fonts")];
-        if let Some(h) = std::env::var_os("HOME") {
-            user_dirs.push(PathBuf::from(h).join("Library/Fonts"));
-        }
-        let mut user_fonts = Vec::new();
-        for dir in user_dirs {
-            let Ok(entries) = std::fs::read_dir(dir) else { continue };
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if seen_paths.contains(&p) {
-                    continue;
-                }
-                let Some(ext) = p.extension().and_then(|s| s.to_str()) else { continue };
-                if !matches!(ext.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc") {
-                    continue;
-                }
-                let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
-                if is_non_text_font(stem) || !seen_families.insert(stem.to_ascii_lowercase()) {
-                    continue;
-                }
-                seen_paths.insert(p.clone());
-                user_fonts.push(FontEntry {
-                    label: stem.to_owned(),
-                    family: stem.to_owned(),
-                    path: p,
-                    cjk: false,
-                    group: "用户字体",
-                });
-            }
-        }
-        user_fonts.sort_by(|a, b| a.label.cmp(&b.label));
-        user_fonts.truncate(64);
-        out.extend(user_fonts);
+        out.extend(other_fonts(&index, &seen_families));
         out
     })
 }
 
+#[cfg(test)]
 pub fn cjk_entries() -> Vec<&'static FontEntry> {
     catalog().iter().filter(|e| e.cjk).collect()
 }
@@ -216,6 +240,17 @@ pub fn find_entry(family: &str) -> Option<&'static FontEntry> {
     catalog()
         .iter()
         .find(|e| e.family.eq_ignore_ascii_case(q) || e.label.eq_ignore_ascii_case(q))
+        .or_else(|| {
+            // Resolve family aliases used in older Windows workbooks.
+            let alias = match q {
+                "PingFang SC" => "Microsoft YaHei",
+                "Heiti SC" => "SimHei",
+                "Songti SC" => "SimSun",
+                "Kaiti SC" => "KaiTi",
+                _ => return None,
+            };
+            catalog().iter().find(|e|e.family.eq_ignore_ascii_case(alias))
+        })
 }
 
 pub fn display_label(family: &str) -> String {
@@ -229,14 +264,14 @@ pub fn display_label(family: &str) -> String {
     }
 }
 
-fn load_font_data(path: &Path) -> Option<Arc<FontData>> {
-    const MAX_FONT_BYTES: u64 = 128 * 1024 * 1024;
+fn load_font_data(path: &Path, index: u32) -> Option<Arc<FontData>> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FONT_BYTES {
         return None;
     }
     let bytes = std::fs::read(path).ok()?;
     let mut face = FontData::from_owned(bytes);
+    face.index = index;
     if path
         .file_name()
         .and_then(|s| s.to_str())
@@ -275,7 +310,8 @@ fn rebuild_fonts(ctx: &egui::Context, reg: &FontRegistry) {
         .cloned()
         .unwrap_or_default();
 
-    if let Some((ref name, ref data)) = reg.global_override {
+    if let Some((name,data)) = ctx.data(|d| d.get_temp::<(String, Arc<FontData>)>(egui::Id::new("ui-font-data"))) {
+        defs.families.insert(FontFamily::Name("document-default".into()), prop_defaults.clone());
         let key = format!("global:{name}");
         defs.font_data.insert(key.clone(), data.clone());
         if let Some(fam) = defs.families.get_mut(&FontFamily::Proportional) {
@@ -310,7 +346,7 @@ pub fn font_data_for_family(family: &str) -> Option<Arc<FontData>> {
     if reg.failed.contains(&entry.family) {
         return None;
     }
-    let Some(data) = load_font_data(&entry.path) else {
+    let Some(data) = load_font_data(&entry.path, entry.index) else {
         reg.failed.insert(entry.family.clone());
         return None;
     };
@@ -338,7 +374,7 @@ pub fn ensure_family(ctx: &egui::Context, family: &str) -> Option<FontFamily> {
                 return None;
             }
             if !reg.loaded.contains_key(&entry.family) {
-                let Some(data) = load_font_data(&entry.path) else {
+                let Some(data) = load_font_data(&entry.path, entry.index) else {
                     reg.failed.insert(entry.family.clone());
                     return None;
                 };
@@ -351,20 +387,69 @@ pub fn ensure_family(ctx: &egui::Context, family: &str) -> Option<FontFamily> {
     }
 }
 
-pub fn apply_global_system_font(ctx: &egui::Context, name: &str, path: &Path) -> bool {
-    let Some(data) = load_font_data(path) else {
-        return false;
-    };
-    let mut reg = registry().lock().unwrap();
-    reg.global_override = Some((name.to_owned(), data));
-    rebuild_fonts(ctx, &reg);
-    true
+pub fn sync_ui_font(ctx: &egui::Context, name: &str) {
+    let id = egui::Id::new("ui-font-selection");
+    if ctx.data(|d| d.get_temp::<String>(id).unwrap_or_default() == name) { return; }
+    let data = if name.is_empty() {None} else {font_data_for_family(name)};
+    ctx.data_mut(|d| {
+        d.insert_temp(id, name.to_owned());
+        let key=egui::Id::new("ui-font-data");
+        d.insert_temp(egui::Id::new("has-ui-font"),data.is_some());
+        if let Some(font) = data {d.insert_temp(key,(name.to_owned(),font));}
+        else {d.remove::<(String,Arc<FontData>)>(key);}
+    });
+    rebuild_fonts(ctx, &registry().lock().unwrap());
 }
 
-pub fn reset_global_system_font(ctx: &egui::Context) {
-    let mut reg = registry().lock().unwrap();
-    reg.global_override = None;
-    rebuild_fonts(ctx, &reg);
+pub fn document_default(ctx: &egui::Context) -> FontFamily {
+    if !ctx.data(|d| d.get_temp::<bool>(egui::Id::new("has-ui-font")).unwrap_or(false)) {
+        return FontFamily::Proportional;
+    }
+    let family = FontFamily::Name("document-default".into());
+    if ctx.fonts(|f|f.families().contains(&family)) {family} else {FontFamily::Proportional}
+}
+
+/// Shared picker for UI, document, topic and CJK fonts. Prioritize faces with
+/// actual CJK coverage, but allow any family and preserve glyph fallbacks.
+pub fn picker(ui: &mut egui::Ui, id: &str, width:f32, current:&str, default_val:&str, generic:bool) -> Option<String> {
+    let mut result=None;
+    let selected=display_label(if current.is_empty(){default_val}else{current});
+    egui::ComboBox::from_id_salt(id).width(width).height(310.).truncate()
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .selected_text(selected)
+        .show_ui(ui,|ui| {
+            ui.set_min_width(185.);
+            let search_id = ui.id().with("font-search");
+            let mut filter=ui.data(|d|d.get_temp::<String>(search_id)).unwrap_or_default();
+            if ui.add(egui::TextEdit::singleline(&mut filter).desired_width(180.).hint_text("搜索字体名称")).changed() {
+                ui.data_mut(|d|d.insert_temp(search_id,filter.clone()));
+            }
+            let query=filter.trim().to_lowercase();
+            let mut row=|ui:&mut egui::Ui,label:&str,value:&str| {
+                let active = current.eq_ignore_ascii_case(value) || current==label || (current.is_empty() && value==default_val);
+                if ui.selectable_label(active,label).on_hover_text(value).clicked() {
+                    if generic && matches!(value,""|"NeverMind"|"sans-serif"|"monospace") || value.is_empty() || font_data_for_family(value).is_some() {
+                        result=Some(value.to_owned());
+                        ui.data_mut(|d|d.remove::<String>(search_id));
+                        ui.memory_mut(|m|m.close_popup());
+                    } else {
+                        ui.colored_label(ui.visuals().error_fg_color,"此字体无法加载");
+                    }
+                }
+            };
+            row(ui,"默认",default_val);
+            if generic {row(ui,"无衬线","sans-serif");row(ui,"等宽","monospace");}
+            for cjk in [true,false] {
+                let mut last="";
+                for entry in catalog().iter().filter(|e|e.cjk==cjk) {
+                    if !query.is_empty() && !entry.label.to_lowercase().contains(&query) && !entry.family.to_lowercase().contains(&query) {continue;}
+                    let group = if cjk {"中日韩字体"} else if entry.group=="用户字体" {"其他已安装字体"} else {entry.group};
+                    if group!=last {ui.separator();ui.weak(group);last=group;}
+                    row(ui,&entry.label,&entry.family);
+                }
+            }
+        });
+    result
 }
 
 #[cfg(test)]
@@ -384,6 +469,29 @@ mod tests {
         }
         assert!(!list.iter().any(|e| e.family.to_ascii_lowercase().contains("lastresort")));
         assert!(!list.iter().any(|e| e.family.to_ascii_lowercase().contains("braille")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_catalog_uses_real_face_names_and_scoped_ui_fallbacks() {
+        let list = catalog();
+        let entry = list.iter().find(|e|e.family.eq_ignore_ascii_case("Segoe UI")).expect("Windows UI font");
+        let data = font_data_for_family(&entry.family).expect("load Segoe UI");
+        let face = ttf_parser::Face::parse(&data.font, data.index).unwrap();
+        assert_eq!(family_names(&face).unwrap().1,entry.family);
+        assert_eq!(data.index,entry.index);
+        let ctx = egui::Context::default();
+        crate::interface::style(&ctx);
+        let _ = ctx.run(Default::default(), |_| {});
+        let before = generation(&ctx);
+        sync_ui_font(&ctx,&entry.family);
+        assert!(generation(&ctx)>before);
+        let _ = ctx.run(Default::default(),|ctx| {
+            assert_ne!(document_default(ctx),FontFamily::Proportional);
+            assert!(ctx.fonts(|f|f.families().contains(&FontFamily::Name("lucide".into()))));
+        });
+        sync_ui_font(&ctx,"");
+        let _ = ctx.run(Default::default(),|ctx|assert_eq!(document_default(ctx),FontFamily::Proportional));
     }
 
     #[test]
@@ -419,7 +527,8 @@ mod tests {
         });
 
         let entry = find_entry("Georgia").unwrap();
-        assert!(apply_global_system_font(&ctx, &entry.label, &entry.path));
+        assert!(font_data_for_family(&entry.family).is_some());
+        sync_ui_font(&ctx,&entry.family);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             ctx.fonts(|f| {
                 let fid = FontId::proportional(14.0);
@@ -430,7 +539,7 @@ mod tests {
                 }
             });
         });
-        reset_global_system_font(&ctx);
+        sync_ui_font(&ctx,"");
     }
 
     #[test]
@@ -466,7 +575,7 @@ mod tests {
 
         for entry in catalog().iter().filter(|e| e.group != "用户字体") {
             assert!(
-                load_font_data(&entry.path).is_some(),
+                load_font_data(&entry.path, entry.index).is_some(),
                 "curated font failed validation: {} ({:?})",
                 entry.family,
                 entry.path

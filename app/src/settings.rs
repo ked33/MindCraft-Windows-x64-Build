@@ -1,3 +1,4 @@
+use crate::shortcuts::{Bindings, Command, ShortcutEditor};
 use eframe::egui::{self, *};
 use serde_json::{json, Value};
 
@@ -147,6 +148,8 @@ impl DateFormat {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
+    pub shortcuts: Bindings,
+    pub ui_font: String,
     pub theme: ThemeMode,
     pub show_previews: bool,
     pub auto_save: bool,
@@ -170,6 +173,8 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            shortcuts: Bindings::default(),
+            ui_font: String::new(),
             theme: ThemeMode::System,
             show_previews: true,
             auto_save: true,
@@ -203,6 +208,8 @@ impl AppSettings {
             s.show_previews = v;
         }
         let cfg = &saved["settings"];
+        s.shortcuts = Bindings::from_json(&cfg["shortcuts"]);
+        s.ui_font = cfg["uiFont"].as_str().unwrap_or_default().to_owned();
         if let Some(t) = cfg["theme"].as_str() {
             s.theme = ThemeMode::from_str(t);
         }
@@ -238,7 +245,7 @@ impl AppSettings {
             }
         }
         if let Some(v) = cfg["defaultPalette"].as_u64() {
-            if (v as usize) < 4 {
+            if v < crate::palettes::COUNT as u64 {
                 s.default_palette = v as usize;
             }
         }
@@ -274,6 +281,8 @@ impl AppSettings {
     pub fn to_json(&self) -> Value {
         json!({
             "theme": self.theme.as_str(),
+            "uiFont": self.ui_font,
+            "shortcuts": self.shortcuts.to_json(),
             "showPreviews": self.show_previews,
             "autoSave": self.auto_save,
             "autoSaveSecs": self.auto_save_secs,
@@ -339,6 +348,7 @@ impl SettingsTab {
 pub struct SettingsModal {
     pub open: bool,
     pub tab: SettingsTab,
+    shortcuts: ShortcutEditor,
 }
 
 impl SettingsModal {
@@ -352,18 +362,21 @@ impl SettingsModal {
         if !self.open {
             return false;
         }
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            if !ctx.memory(|m| m.any_popup_open()) {
-                self.open = false;
-                return false;
-            }
+        let mut changed = false;
+        if self.tab == SettingsTab::Shortcuts && self.shortcuts.capturing() {
+            changed |= self.shortcuts.capture(ctx, &mut settings.shortcuts);
+        } else if settings.shortcuts.take(ctx, Command::Close)
+            || settings.shortcuts.take(ctx, Command::Settings)
+            || (!ctx.memory(|m|m.any_popup_open()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))) {
+            self.open = false;
+            self.shortcuts.cancel();
+            return false;
         }
         let dark = resolve_dark(settings.theme, ctx);
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 48.0).clamp(540.0, 700.0);
         let modal_h = (screen.height() - 48.0).clamp(420.0, 520.0);
         let modal_rect = Rect::from_center_size(screen.center(), vec2(modal_w, modal_h));
-        let mut changed = false;
         let mut close_clicked = false;
 
         Area::new(Id::new("settings-backdrop"))
@@ -486,6 +499,7 @@ impl SettingsModal {
                                     fg,
                                 );
                                 if res.clicked() {
+                                    self.shortcuts.cancel();
                                     self.tab = tab;
                                 }
                             }
@@ -506,7 +520,10 @@ impl SettingsModal {
                         ui.scope_builder(UiBuilder::new().max_rect(body_rect), |ui| {
                             ui.label(RichText::new(self.tab.label()).size(16.0).strong().color(ink));
                             ui.add_space(10.0);
-                            ScrollArea::vertical().id_salt("settings-modal-scroll").show(ui, |ui| {
+                            if self.tab == SettingsTab::Shortcuts {
+                                changed |= self.shortcuts.header(ui, &mut settings.shortcuts);
+                            }
+                            ScrollArea::vertical().id_salt(("settings-modal-scroll", self.tab as u8)).show(ui, |ui| {
                                 ui.set_width(body_rect.width());
                                 ui.spacing_mut().item_spacing.y = 14.0;
                                 match self.tab {
@@ -529,6 +546,17 @@ impl SettingsModal {
                                                 settings.theme = v;
                                                 changed = true;
                                             }
+                                            group_sep(ui, dark);
+                                            ui.horizontal(|ui| {
+                                                ui.label("全局界面字体");
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if let Some(value) = crate::fonts::picker(ui, "ui-font", 184., &settings.ui_font, "", false) {
+                                                        settings.ui_font = value;
+                                                        changed = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.weak("适用于首页、设置、工具栏和侧栏等界面。");
                                             #[cfg(windows)]
                                             {
                                                 group_sep(ui, dark);
@@ -636,7 +664,7 @@ impl SettingsModal {
                                             if row_toggle(
                                                 ui,
                                                 "新建节点后自动进入编辑",
-                                                Some("按 Tab / Return 创建主题后立即编辑标题"),
+                                                Some("创建子主题或同级主题后立即编辑标题"),
                                                 &mut settings.edit_new_topic,
                                                 true,
                                                 dark,
@@ -672,12 +700,9 @@ impl SettingsModal {
                                                 "新建导图默认配色",
                                                 None,
                                                 settings.default_palette,
-                                                &[
-                                                    (0, "经典彩虹"),
-                                                    (1, "莫兰迪灰"),
-                                                    (2, "活力暖色"),
-                                                    (3, "静谧深海"),
-                                                ],
+                                                &(0..crate::palettes::COUNT)
+                                                    .map(|k| (k, crate::palettes::name(k)))
+                                                    .collect::<Vec<_>>(),
                                                 true,
                                                 dark,
                                             ) {
@@ -790,41 +815,7 @@ impl SettingsModal {
                                         });
                                     }
                                     SettingsTab::Shortcuts => {
-                                        for (title, items) in [
-                                            ("文件与标签页", &[
-                                                (&["⌘", "N"][..], "新建导图"),
-                                                (&["⌘", "T"][..], "新建标签页"),
-                                                (&["⌘", "O"][..], "打开文件"),
-                                                (&["⌘", "S"][..], "保存导图"),
-                                                (&["⌘", "W"][..], "关闭当前标签页"),
-                                                (&["⌘", "1~9"][..], "切换标签页"),
-                                                (&["⌘", ","][..], "打开偏好设置"),
-                                            ][..]),
-                                            ("主题编辑", &[
-                                                (&["Tab"][..], "新建子主题"),
-                                                (&["Return"][..], "新建同级主题"),
-                                                (&["Space"][..], "编辑主题标题"),
-                                                (&["⇧", "Return"][..], "标题内换行"),
-                                                (&["⌥", "↑ / ↓"][..], "调整同级顺序"),
-                                            ][..]),
-                                            ("视图与导航", &[
-                                                (&["⌘", "F"][..], "全局查找与替换"),
-                                                (&["⌘", "/"][..], "折叠 / 展开分支"),
-                                                (&["⌘", ";"][..], "聚焦当前分支"),
-                                                (&["⌘", "0"][..], "重置为 100% 缩放"),
-                                                (&["Esc"][..], "退出编辑 / 专注 / 甘特图"),
-                                            ][..]),
-                                        ] {
-                                            ui.label(RichText::new(title).size(12.5).strong().color(muted));
-                                            settings_group(ui, dark, |ui| {
-                                                for (i, (keys, desc)) in items.iter().enumerate() {
-                                                    if i > 0 {
-                                                        group_sep(ui, dark);
-                                                    }
-                                                    shortcut_row(ui, keys, desc, dark);
-                                                }
-                                            });
-                                        }
+                                        changed |= self.shortcuts.rows(ui, &mut settings.shortcuts);
                                     }
                                 }
                             });
@@ -833,6 +824,7 @@ impl SettingsModal {
             });
 
         if close_clicked {
+            self.shortcuts.cancel();
             self.open = false;
         }
         changed
@@ -972,39 +964,19 @@ fn row_dropdown<T: Copy + PartialEq>(
                     |ui| {
                         ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
                         ui.set_min_width(136.0);
-                        for (val, label) in options {
-                            if crate::interface::menu_check(ui, label, *val == current).clicked() {
-                                picked = Some(*val);
+                        ScrollArea::vertical().max_height(210.).show(ui, |ui| {
+                            for (val, label) in options {
+                                if crate::interface::menu_check(ui, label, *val == current).clicked() {
+                                    picked = Some(*val);
+                                }
                             }
-                        }
+                        });
                     },
                 );
             }
         });
     });
     picked
-}
-
-fn shortcut_row(ui: &mut Ui, keys: &[&str], desc: &str, dark: bool) {
-    let ink = if dark { Color32::from_rgb(242, 245, 250) } else { Color32::from_rgb(30, 34, 42) };
-    let cap_bg = if dark { Color32::from_rgb(58, 63, 75) } else { Color32::WHITE };
-    let cap_border = if dark { Color32::from_rgb(76, 82, 96) } else { Color32::from_rgb(214, 218, 226) };
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.0), Layout::left_to_right(Align::Center), |ui| {
-        ui.label(RichText::new(desc).size(13.0).color(ink));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for k in keys.iter().rev() {
-                Frame::new()
-                    .fill(cap_bg)
-                    .stroke(Stroke::new(1.0_f32, cap_border))
-                    .corner_radius(6.0)
-                    .inner_margin(Margin::symmetric(7, 3))
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(*k).monospace().size(11.5).color(ink));
-                    });
-            }
-        });
-    });
 }
 
 #[cfg(all(target_os = "macos", not(test)))]
@@ -1075,6 +1047,8 @@ mod tests {
         assert!(migrated.export_expand_folded);
 
         let custom = AppSettings {
+            shortcuts: Bindings::default(),
+            ui_font: "Georgia".into(),
             theme: ThemeMode::Dark,
             show_previews: false,
             auto_save: false,
@@ -1111,7 +1085,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::interface::style(&ctx);
         let mut settings = AppSettings::default();
-        let mut modal = SettingsModal { open: true, tab: SettingsTab::General };
+        let mut modal = SettingsModal { open: true, tab: SettingsTab::General, ..Default::default() };
         for tab in SettingsTab::ALL {
             modal.tab = tab;
             let _ = ctx.run(egui::RawInput {

@@ -1,6 +1,15 @@
+use crate::shortcuts::Command as Shortcut;
 use crate::{recovery::Snapshot, editor::Editor, library::{Choice, Library, LibraryPalette}};
 use eframe::{egui, App};
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum OpenTarget {
+    #[default]
+    Current,
+    Foreground,
+    Background,
+}
 
 pub struct Workspace {
     library: Library,
@@ -89,7 +98,7 @@ impl Workspace {
         let mut ed = Editor::new(path, None);
         ed.custom_title_bar = self.library.settings.custom_title_bar();
         ed.canvas.layout = self.library.settings.default_layout;
-        ed.canvas.palette = self.library.settings.default_palette;
+        if ed.path.is_none() { ed.use_default_palette(self.library.settings.default_palette); }
         self.tabs.push(ed);
         self.active = self.tabs.len() - 1;
         self.home = false;
@@ -112,6 +121,49 @@ impl Workspace {
             self.last = None;
             self.home = true;
             self.resume = false;
+        }
+    }
+
+    fn open_recent(&mut self, path: PathBuf, target: OpenTarget) {
+        // Validate the file in an independent editor before asking to discard
+        // unsaved changes. A failed open must never create or replace a tab.
+        let ed = Editor::new(Some(path.clone()), None);
+        if ed.message.starts_with("打开失败") || ed.message == "文件没有画布" {
+            self.editor_mut().message = ed.message;
+            return;
+        }
+        match target {
+            OpenTarget::Current => {
+                if !self.editor().confirm() { return; }
+                *self.editor_mut() = ed;
+            }
+            OpenTarget::Foreground | OpenTarget::Background => {
+                self.tabs.push(ed);
+                if target == OpenTarget::Foreground { self.active = self.tabs.len()-1; }
+            }
+        }
+        self.library.remember(&path);
+        self.last = self.editor().path.clone();
+    }
+
+    fn global_keys(&mut self, ctx: &egui::Context) {
+        if self.settings_modal.open || self.editor().pitch.active {return;}
+        let keys = self.library.settings.shortcuts.clone();
+        if keys.take(ctx, Shortcut::Settings) {
+            self.settings_modal.open = true;
+        } else if keys.take(ctx, Shortcut::Close) {
+            self.close_active_tab(ctx);
+        } else if !self.home {
+            if keys.take(ctx, Shortcut::NewTab) {
+                self.new_tab(None);
+            } else if self.tabs.len() > 1 {
+                for (idx, cmd) in Shortcut::TABS.into_iter().enumerate() {
+                    if keys.take(ctx, cmd) {
+                        self.active = if idx == 8 {self.tabs.len()-1} else {idx.min(self.tabs.len()-1)};
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -299,33 +351,20 @@ impl App for Workspace {
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("theme-label"), self.library.settings.theme.label().to_owned()));
         self.sync_tab_settings(dark);
 
-        if !self.editor().pitch.active {
-            if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Comma))) {
-                self.settings_modal.open = !self.settings_modal.open;
-            }
-            if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W))) {
-                if self.settings_modal.open {
-                    self.settings_modal.open = false;
-                } else {
-                    self.close_active_tab(ctx);
-                }
-            }
-            if self.settings_modal.open && !ctx.memory(|m| m.any_popup_open()) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                self.settings_modal.open = false;
-            }
-            if !self.home && !self.settings_modal.open && self.tabs.len() > 1 {
-                let digits = [
-                    egui::Key::Num1, egui::Key::Num2, egui::Key::Num3,
-                    egui::Key::Num4, egui::Key::Num5, egui::Key::Num6,
-                    egui::Key::Num7, egui::Key::Num8, egui::Key::Num9,
-                ];
-                for (idx, key) in digits.into_iter().enumerate() {
-                    if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key))) {
-                        self.active = if idx == 8 { self.tabs.len() - 1 } else { idx.min(self.tabs.len() - 1) };
-                        break;
-                    }
-                }
-            }
+        let keys = self.library.settings.shortcuts.clone();
+        keys.install(ctx);
+        crate::fonts::sync_ui_font(ctx, &self.library.settings.ui_font);
+        self.global_keys(ctx);
+        // Settings render last. Isolate their input from the underlying canvas,
+        // search fields and home shortcuts, including text and IME events.
+        let mut modal_events = Vec::new();
+        if self.settings_modal.open {
+            ctx.input_mut(|i| i.events.retain(|event| {
+                if crate::shortcuts::keyboard_event(event) {
+                    modal_events.push(event.clone());
+                    false
+                } else { true }
+            }));
         }
 
         if self.home {
@@ -362,18 +401,16 @@ impl App for Workspace {
             }
             let action = self.library.show(ctx, self.resume);
             let drop = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
-            let hotkey = ctx.input(|i| {
-                if i.modifiers.command && i.key_pressed(egui::Key::O) { Some(Choice::Open) }
-                else if i.modifiers.command && i.key_pressed(egui::Key::N) { Some(Choice::New) }
-                else { None }
-            });
+            let hotkey = if keys.take(ctx, Shortcut::Open) { Some(Choice::Open) }
+                else if keys.take(ctx, Shortcut::New) { Some(Choice::New) }
+                else { None };
             if let Some(choice) = drop.map(Choice::Path).or(hotkey).or(action) {
                 self.dispatch(ctx, choice);
             }
             self.editor_mut().finish_frame(ctx);
         } else {
-            if ctx.input_mut(|i| i.modifiers.command && i.consume_key(egui::Modifiers::COMMAND, egui::Key::T)) {
-                self.new_tab(None);
+            if ctx.memory(|m| m.any_popup_open()) {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::new("recent-paths"),self.library.recent_paths()));
             }
             let show_tabs = self.tabs.len() > 1 && !self.editor().focus && !self.editor().pitch.active;
             let mut switch_to = None;
@@ -431,7 +468,7 @@ impl App for Workspace {
                                         });
                                     });
                             }
-                            if ui.small_button("+").on_hover_text("新建标签页 (⌘T)").clicked() {
+                            if ui.small_button("+").on_hover_text(keys.tip(Shortcut::NewTab,"新建标签页")).clicked() {
                                 add_new = true;
                             }
                         });
@@ -468,6 +505,10 @@ impl App for Workspace {
                     self.library.remember(&saved_path);
                 }
             }
+            if let Some((path, target)) = ctx.data_mut(|d| d.remove_temp::<(PathBuf, OpenTarget)>(egui::Id::new("open-recent"))) {
+                self.open_recent(path, target);
+                ctx.request_repaint();
+            }
             let cur_path = self.editor().path.clone();
             if cur_path != self.last {
                 if self.editor().shot.is_none() {
@@ -476,6 +517,7 @@ impl App for Workspace {
                 self.last = cur_path;
             }
         }
+        ctx.input_mut(|i| i.events.extend(modal_events));
         let custom = self.library.settings.custom_title_bar();
         let warning = self.library.warning();
         if self.settings_modal.show(ctx, &mut self.library.settings, system_dark, warning) {
@@ -509,6 +551,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recent_open_targets_replace_activate_or_preserve_current_tab() {
+        let mut ws = Workspace::new(None,None,Library::default());
+        let dir = std::env::temp_dir().join(format!("mindcraft-recent-{}",std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("map.xmind");
+        crate::document::Document::blank().save(&path).unwrap();
+        ws.home=false;
+        ws.open_recent(path.clone(),OpenTarget::Current);
+        assert_eq!(ws.tabs.len(),1);
+        assert_eq!(ws.editor().path.as_ref(),Some(&path));
+        ws.editor_mut().dirty=true;
+        ws.open_recent(path.clone(),OpenTarget::Background);
+        assert_eq!((ws.tabs.len(),ws.active),(2,0));
+        assert!(ws.editor().dirty);
+        ws.open_recent(path.clone(),OpenTarget::Foreground);
+        assert_eq!((ws.tabs.len(),ws.active),(3,2));
+        assert_eq!(ws.editor().path.as_ref(),Some(&path));
+        assert!(!ws.editor().dirty);
+        std::fs::remove_file(&path).unwrap();
+        ws.open_recent(path,OpenTarget::Foreground);
+        assert_eq!((ws.tabs.len(),ws.active),(3,2));
+        assert!(ws.editor().message.starts_with("打开失败"));
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn command_shortcuts_switch_and_close_tabs() {
         let mut ws = Workspace::new(None, None, Library::default());
         ws.new_tab(None);
@@ -518,6 +586,10 @@ mod tests {
 
         let ctx = egui::Context::default();
         let frame_with = |ws: &mut Workspace, key: egui::Key| {
+            // Separate presses, even for successive Ctrl+W checks.
+            let _ = ctx.run(egui::RawInput { events: vec![egui::Event::Key {
+                key, physical_key:None, pressed:false, repeat:false, modifiers:egui::Modifiers::COMMAND,
+            }], ..Default::default() }, |_| {});
             let _ = ctx.run(egui::RawInput {
                 events: vec![egui::Event::Key {
                     key,
@@ -528,21 +600,7 @@ mod tests {
                 }],
                 ..Default::default()
             }, |ctx| {
-                if !ws.home && ws.tabs.len() > 1 {
-                    let digits = [
-                        egui::Key::Num1, egui::Key::Num2, egui::Key::Num3,
-                        egui::Key::Num4, egui::Key::Num5, egui::Key::Num6,
-                        egui::Key::Num7, egui::Key::Num8, egui::Key::Num9,
-                    ];
-                    for (idx, dk) in digits.into_iter().enumerate() {
-                        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, dk))) {
-                            ws.active = if idx == 8 { ws.tabs.len() - 1 } else { idx.min(ws.tabs.len() - 1) };
-                        }
-                    }
-                }
-                if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W))) {
-                    ws.close_active_tab(ctx);
-                }
+                ws.global_keys(ctx);
             });
         };
 
@@ -571,9 +629,7 @@ mod tests {
             }],
             ..Default::default()
         }, |ctx| {
-            if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::Comma))) {
-                ws.settings_modal.open = true;
-            }
+            ws.global_keys(ctx);
         });
         assert!(ws.settings_modal.open);
         assert!(!ws.home);

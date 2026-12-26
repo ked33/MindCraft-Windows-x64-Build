@@ -349,7 +349,7 @@ impl Node {
 
     fn galley(&self, p: &Painter, z: f32) -> Arc<egui::Galley> {
         let primary_family = crate::fonts::ensure_family(p.ctx(), &self.font_family)
-            .unwrap_or(egui::FontFamily::Proportional);
+            .unwrap_or_else(||crate::fonts::document_default(p.ctx()));
         let cjk_override = if !self.cjk_font.is_empty() {
             crate::fonts::ensure_family(p.ctx(), &self.cjk_font)
         } else {
@@ -378,7 +378,8 @@ struct Map {
 }
 impl Map {
     fn build(p: &Painter, sheet: &Value, layout: usize, palette: usize) -> Self {
-        Self::build_with_theme(p, sheet, layout, palette, false)
+        let dark = Style::new(&sheet["theme"], "map", sheet).color("svg:fill").is_some_and(crate::palettes::dark);
+        Self::build_with_theme(p, sheet, layout, palette, dark)
     }
     fn build_with_theme(p: &Painter, sheet: &Value, layout: usize, palette: usize, dark_paper: bool) -> Self {
         let theme = &sheet["theme"];
@@ -452,7 +453,10 @@ impl Map {
             if let Some(s) = theme.get(level).and_then(|s|s.get("properties")) {style.0.insert(2,s);}
         }
         let own = if role=="floatingTopic" && sheet["floatingTopicAutoColor"]=="follow-color-theme" {Some(inherited)} else {style.color("svg:fill")};
-        let accent = if depth == 1 {own.unwrap_or(inherited)} else {inherited};
+        // Full palettes share a main-topic fill, but each branch keeps its own accent.
+        let scheme_fill = role == "mainTopic" && crate::palettes::index(sheet).is_some_and(crate::palettes::full)
+            && v["style"]["properties"]["svg:fill"].is_null();
+        let accent = if depth == 1 && !scheme_fill {own.unwrap_or(inherited)} else {inherited};
         let classic=self.classic;
         let default_shape=if classic && role=="subTopic" {"underline"} else {"roundedRect"};
         let shape=style.text("shape-class").rsplit('.').next().filter(|s|!s.is_empty()).unwrap_or(default_shape);
@@ -519,7 +523,10 @@ impl Map {
             parent, kids:vec![], end:i+1, side, depth, accent, fill, rect:Rect::NOTHING, span:0., font, wrap, pad, labels,
             shape: shape.to_owned(), cjk_font:self.cjk_font.clone(),transform:style.text("fo:text-transform").to_owned(),endpoint:branch_style.text("arrow-end-class").to_owned(),compact: self.compact, classic,
             line_class:branch_style.text("line-class").rsplit('.').next().unwrap_or("").to_owned(), line_pattern:branch_style.text("line-pattern").to_owned(), border_pattern:style.text("border-line-pattern").to_owned(),
-            font_family:style.text("fo:font-family").to_owned(),
+            font_family:match style.text("fo:font-family") {
+                "" | "NeverMind" if !field(sheet, "mindcraftSystemFont").is_empty() => field(sheet, "mindcraftSystemFont"),
+                family => family,
+            }.to_owned(),
             align:match style.text("fo:text-align"){"left"|"start"=>egui::Align::Min,"right"|"end"=>egui::Align::Max,_=>egui::Align::Center},
             strike: style.text("fo:text-decoration").split_whitespace().any(|d|d=="line-through"),
             note: v["notes"].as_object().is_some_and(|o| !o.is_empty()), image: TopicImage::from_topic(v), fg, bold,
@@ -1075,7 +1082,7 @@ impl Canvas {
         let dark_ui = ui.visuals().dark_mode;
         let explicit_bg = Style::new(&sheet["theme"], "map", sheet).color("svg:fill");
         let paper = explicit_bg.unwrap_or(if dark_ui { Color::from_rgb(24, 26, 32) } else { Color::WHITE });
-        let dark_paper = (0.299 * paper.r() as f32 + 0.587 * paper.g() as f32 + 0.114 * paper.b() as f32) < 96.0;
+        let dark_paper = crate::palettes::dark(paper);
         p.rect_filled(area, 0., paper);
         let key = LayoutCacheKey {
             sheet_hash: hash_value(sheet),
@@ -1380,6 +1387,8 @@ impl Canvas {
             }
         }
         response.context_menu(|ui| {
+            use crate::shortcuts::{Bindings,Command as C};
+            let keys = Bindings::current(ui.ctx());
             ui.spacing_mut().item_spacing = vec2(0., 2.);
             ui.set_min_width(188.);
             if let Some(n) = self.menu.0.as_ref().and_then(|id|map.index_of(id).map(|i|&map.nodes[i])) {
@@ -1387,43 +1396,43 @@ impl Canvas {
                 let mut item = |ui:&mut egui::Ui, icon: Option<char>, text:&str, hint: Option<&str>, action:Action| {
                     if crate::interface::menu_item(ui, icon, text, hint, true).clicked() { actions.push(action); ui.close_menu(); }
                 };
-                item(ui, Some('\u{e132}'), "编辑主题", None, Action::Edit(id.into()));
+                item(ui, Some('\u{e132}'), "编辑主题", keys.hint(C::Edit).as_deref(), Action::Edit(id.into()));
                 if n.parent.is_some() && n.has_position {
                     item(ui, Some('\u{e14b}'), "恢复自动排版", None, Action::AutoPlace(id.into()));
                 }
-                item(ui, Some('\u{e140}'), "添加子主题", None, Action::Child(id.into()));
+                item(ui, Some('\u{e140}'), "添加子主题", keys.hint(C::Child).as_deref(), Action::Child(id.into()));
                 if n.parent.is_some() && !n.summary {
-                    item(ui, Some('\u{e140}'), "添加同级主题", None, Action::Sibling(id.into()));
+                    item(ui, Some('\u{e140}'), "添加同级主题", keys.hint(C::Sibling).as_deref(), Action::Sibling(id.into()));
                 }
                 if map.reorder_target(id, -1, true).is_some() || map.reorder_target(id, 1, true).is_some() {
                     if let Some((anchor, after)) = map.reorder_target(id, -1, true) {
-                        item(ui, Some('\u{e04e}'), "上移", Some("⌥↑"), Action::Beside(id.into(), anchor, after));
+                        item(ui, Some('\u{e04e}'), "上移", keys.hint(C::MoveUp).as_deref(), Action::Beside(id.into(), anchor, after));
                     }
                     if let Some((anchor, after)) = map.reorder_target(id, 1, true) {
-                        item(ui, Some('\u{e046}'), "下移", Some("⌥↓"), Action::Beside(id.into(), anchor, after));
+                        item(ui, Some('\u{e046}'), "下移", keys.hint(C::MoveDown).as_deref(), Action::Beside(id.into(), anchor, after));
                     }
                 } else {
                     if let Some((anchor, after)) = map.reorder_target(id, -1, false) {
-                        item(ui, Some('\u{e04c}'), "左移", Some("⌥←"), Action::Beside(id.into(), anchor, after));
+                        item(ui, Some('\u{e04c}'), "左移", keys.hint(C::MoveLeft).as_deref(), Action::Beside(id.into(), anchor, after));
                     }
                     if let Some((anchor, after)) = map.reorder_target(id, 1, false) {
-                        item(ui, Some('\u{e04d}'), "右移", Some("⌥→"), Action::Beside(id.into(), anchor, after));
+                        item(ui, Some('\u{e04d}'), "右移", keys.hint(C::MoveRight).as_deref(), Action::Beside(id.into(), anchor, after));
                     }
                 }
-                if !n.callout { item(ui, Some('\u{e077}'), "插入标注", None, Action::AddCallout(id.into())); }
-                item(ui, Some('\u{e0f0}'), "插入本地图片…", None, Action::InsertImage(id.into()));
-                item(ui, Some('\u{e105}'), "设置超链接…", None, Action::EditField(id.into(),"超链接"));
+                if !n.callout { item(ui, Some('\u{e077}'), "插入标注", keys.hint(C::Callout).as_deref(), Action::AddCallout(id.into())); }
+                item(ui, Some('\u{e0f0}'), "插入本地图片…", keys.hint(C::Image).as_deref(), Action::InsertImage(id.into()));
+                item(ui, Some('\u{e105}'), "设置超链接…", keys.hint(C::Link).as_deref(), Action::EditField(id.into(),"超链接"));
                 if !n.href.is_empty() { item(ui, Some('\u{e0b9}'), "打开超链接", None, Action::OpenLink(id.into())); }
-                item(ui, Some('\u{e164}'), "插入公式 (LaTeX)…", None, Action::EditField(id.into(),"公式"));
+                item(ui, Some('\u{e164}'), "插入公式 (LaTeX)…", keys.hint(C::Formula).as_deref(), Action::EditField(id.into(),"公式"));
                 if n.can_fold() {
-                    item(ui, Some('\u{e071}'), if n.folded(){"展开分支"}else{"折叠分支"}, None, Action::Toggle(id.into()));
+                    item(ui, Some('\u{e071}'), if n.folded(){"展开分支"}else{"折叠分支"}, keys.hint(C::Fold).as_deref(), Action::Toggle(id.into()));
                 }
                 if !n.kids.is_empty() { item(ui, Some('\u{e10b}'), "按标题排序子主题", None, Action::SortChildren(id.into())); }
-                if id!=map.nodes[0].id() { item(ui, Some('\u{e256}'), "聚焦此分支 / 退出聚焦", None, Action::ToggleScope(id.into())); }
+                if id!=map.nodes[0].id() { item(ui, Some('\u{e256}'), "聚焦此分支 / 退出聚焦", keys.hint(C::FocusBranch).as_deref(), Action::ToggleScope(id.into())); }
                 crate::interface::menu_sep(ui);
-                item(ui, Some('\u{e0a3}'), "复制样式", None, Action::CopyStyle(id.into()));
-                item(ui, Some('\u{e087}'), "粘贴样式", None, Action::PasteStyle(id.into()));
-                item(ui, Some('\u{e14b}'), "重置样式", None, Action::ResetStyle(id.into()));
+                item(ui, Some('\u{e0a3}'), "复制样式", keys.hint(C::CopyStyle).as_deref(), Action::CopyStyle(id.into()));
+                item(ui, Some('\u{e087}'), "粘贴样式", keys.hint(C::PasteStyle).as_deref(), Action::PasteStyle(id.into()));
+                item(ui, Some('\u{e14b}'), "重置样式", keys.hint(C::ResetStyle).as_deref(), Action::ResetStyle(id.into()));
                 if id!=map.nodes[0].id() {
                     crate::interface::menu_sep(ui);
                     if crate::interface::menu_item_danger(ui, Some('\u{e18d}'), "删除主题", true).clicked() {
@@ -1582,16 +1591,27 @@ impl Canvas {
                 }
                 // Opening an inserted topic can deliver the same Enter/Tab that created it.
                 // Explicitly match modifiers: consume_key(NONE, Enter) also matches Shift.
+                use crate::shortcuts::{Bindings,Chord,Command as C,Scope};
+                let bindings = Bindings::current(ui.ctx());
                 let mut finish = None;
-                ui.input_mut(|i| i.events.retain(|e| {
+                ui.input_mut(|i| i.events.retain_mut(|e| {
                     let egui::Event::Key {key, pressed:true, modifiers, ..} = e else { return true; };
-                    match (*key, *modifiers) {
-                        (egui::Key::Enter | egui::Key::Tab, egui::Modifiers::NONE) => {
-                            if !fresh { finish = Some(true); } false
+                    if *key == egui::Key::Escape && *modifiers == egui::Modifiers::NONE {
+                        finish=Some(false);
+                        return false;
+                    }
+                    match bindings.resolve(Scope::Title, Chord::new(*key,*modifiers)) {
+                        Some(C::CommitTitle) => {
+                            if !fresh { finish = Some(true); }
+                            false
                         }
-                        (egui::Key::Enter, egui::Modifiers::SHIFT) if fresh => false,
-                        (egui::Key::Escape, egui::Modifiers::NONE) => {finish = Some(false); false}
-                        _ => true,
+                        Some(C::NewLine) if !fresh => {
+                            *key = egui::Key::Enter;
+                            *modifiers = egui::Modifiers::SHIFT;
+                            true
+                        }
+                        Some(C::NewLine) => false,
+                        _ => !(*key == egui::Key::Enter && modifiers.shift),
                     }
                 }));
                 let topic_rect = view.rect(n.rect);
@@ -2349,9 +2369,9 @@ pub(crate) fn export_shapes_ex(ctx: &egui::Context, sheet: &Value, _doc: &Docume
             for boundary in &map.boundaries { boundary.paint(&p, view); }
             draw_edges(&p, &map, view);
             draw_summaries(&p, &map, view, &[]);
-            for rel in relations { rel.paint(&p, view, Color::WHITE); }
+            for rel in relations { rel.paint(&p, view, scene.paper); }
             for n in &map.nodes {
-                draw_topic(&p, n, view, false, false, false, false, None, None, false, false);
+                draw_topic(&p, n, view, false, false, false, false, None, None, false, map.dark_paper);
             }
         });
     });

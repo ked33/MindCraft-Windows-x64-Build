@@ -1,7 +1,6 @@
 use super::*;
 use egui::{pos2, vec2, Align2, FontId, Rect, Response, Sense, Stroke};
 
-const MAP_PALETTE_NAMES: [&str; 4] = ["经典", "柔和", "明快", "石墨"];
 const MAP_LINE: Color32 = Color32::from_rgb(224, 227, 230);
 
 fn map_caption(ui: &mut Ui, name: &str) {
@@ -294,10 +293,8 @@ impl Editor {
             .split_whitespace()
             .filter_map(|s| Color32::from_hex(s).ok())
             .collect();
-        let index = (0..4).find(|&n| visible.eq_ignore_ascii_case(&palette_text(n)));
-        let palette_name = index.map_or(if colors.is_empty() { "无" } else { "自定义" }, |k| {
-            MAP_PALETTE_NAMES[k]
-        });
+        let index = (0..palettes::COUNT).find(|&n| visible.eq_ignore_ascii_case(&palette_text(n)));
+        let palette_name = index.map_or(if colors.is_empty() { "无" } else { "自定义" }, palettes::name);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.;
             map_caption(ui, "配色方案");
@@ -311,22 +308,32 @@ impl Editor {
                     false,
                 );
                 map_popover(ui, &preview, |ui| {
-                    if ui.selectable_label(colors.is_empty(), "无").clicked() {
-                        self.map_scheme(None, "");
-                        ui.memory_mut(|m| m.close_popup());
-                    }
-                    for (k, name) in MAP_PALETTE_NAMES.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            if ui.selectable_label(index == Some(k), *name).clicked() {
-                                self.map_scheme(Some(k), &palette_text(k));
-                                ui.memory_mut(|m| m.close_popup());
+                    egui::ScrollArea::vertical().max_height(210.).show(ui, |ui| {
+                        ui.set_min_width(180.);
+                        if ui.selectable_label(colors.is_empty(), "无").clicked() {
+                            self.map_scheme(None, "");
+                            ui.memory_mut(|m| m.close_popup());
+                        }
+                        for k in 0..palettes::COUNT {
+                            if k == PALETTES.len() {
+                                ui.separator();
+                                ui.weak("ramo");
+                            } else if k == PALETTES.len() + 16 {
+                                ui.separator();
+                                ui.weak("编辑器配色");
                             }
-                            for n in PALETTES[k] {
-                                let (r, _) = ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
-                                ui.painter().rect_filled(r, 2., color(n));
-                            }
-                        });
-                    }
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(index == Some(k), palettes::name(k)).clicked() {
+                                    self.choose_palette(k);
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                                for c in palette_text(k).split_whitespace().filter_map(|s| Color32::from_hex(s).ok()) {
+                                    let (r, _) = ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
+                                    ui.painter().rect_filled(r, 2., c);
+                                }
+                            });
+                        }
+                    });
                 });
                 let add = ui
                     .add_sized([38., 31.], egui::Button::new(RichText::new("＋").size(19.)))
@@ -411,7 +418,7 @@ impl Editor {
             } else if !scheme.is_empty() && scheme != "none" {
                 self.map_property(MapTarget::Sheet, "multi-line-colors", &scheme);
             } else {
-                self.choose_palette(self.canvas.palette.min(3));
+                self.choose_palette(self.canvas.palette);
             }
         }
         if !rainbow {
@@ -495,48 +502,25 @@ impl Editor {
         }
         self.map_attr_switch(ui, "手绘风格", "mindcraftHandDrawn", json!(true), Value::Null);
         rule(ui);
-        let mut cjk_opts: Vec<(&str, &str)> = vec![("默认", "")];
-        let cjk_list = crate::fonts::cjk_entries();
-        for e in &cjk_list {
-            cjk_opts.push((e.label.as_str(), e.family.as_str()));
-        }
-        if let Some(s) = map_select(
-            ui,
-            "中日韩字体",
-            self.map_prop(MapTarget::Sheet, "cjk-font-family"),
-            &cjk_opts,
-        ) {
-            self.map_update_property(MapTarget::Sheet, "cjk-font-family", &s);
-        }
-        let sys_fonts = crate::fonts::catalog();
-        if !sys_fonts.is_empty() {
-            let cur_sys = self.sheet()["mindcraftSystemFont"].as_str().unwrap_or("").to_owned();
-            let preview = if cur_sys.is_empty() { "系统默认".to_owned() } else { crate::fonts::display_label(&cur_sys) };
+        for (label, current) in [
+            ("中日韩字体", self.map_prop(MapTarget::Sheet, "cjk-font-family").to_owned()),
+            ("系统字体", text(self.sheet(), "mindcraftSystemFont").to_owned()),
+        ] {
             ui.horizontal(|ui| {
-                ui.label("系统字体");
+                ui.label(label);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("system-font-picker")
-                        .width(126.)
-                        .height(300.)
-                        .selected_text(preview)
-                        .show_ui(ui, |ui| {
-                            if ui.selectable_label(cur_sys.is_empty(), "系统默认").clicked() {
-                                self.map_set_attr("mindcraftSystemFont", Value::Null);
-                                crate::fonts::reset_global_system_font(ui.ctx());
-                            }
-                            for entry in sys_fonts {
-                                let active = cur_sys == entry.family || cur_sys == entry.label;
-                                let clicked = ui.selectable_label(active, &entry.label).clicked();
-                                if clicked && crate::fonts::apply_global_system_font(ui.ctx(), &entry.label, &entry.path) {
-                                    self.map_set_attr("mindcraftSystemFont", json!(entry.family));
-                                }
-                            }
-                        });
+                    if let Some(s) = crate::fonts::picker(ui, label, 126., &current, "", false) {
+                        if label == "中日韩字体" {
+                            self.map_update_property(MapTarget::Sheet,"cjk-font-family",&s);
+                        } else {
+                            self.map_set_attr("mindcraftSystemFont",if s.is_empty() {Value::Null} else {json!(s)});
+                        }
+                    }
                 });
             });
         }
         ui.label(
-            RichText::new("中日韩字体，设置后将优化与西文字体混合排版的字体效果。")
+            RichText::new("中日韩字体优先用于中日韩文字。系统字体用于本画布未指定字体的主题。")
                 .size(10.5)
                 .color(Color32::GRAY),
         );
@@ -573,29 +557,6 @@ impl Editor {
                 }
             }
         });
-    }
-
-    fn map_scheme(&mut self, k: Option<usize>, colors: &str) {
-        let rainbow = if colors.is_empty() { "none" } else { colors };
-        if self.map_prop(MapTarget::Sheet, "multi-line-colors") != rainbow {
-            if let Some(k) = k {
-                self.choose_palette(k);
-            } else if !self.map_property(MapTarget::Sheet, "multi-line-colors", rainbow) {
-                return;
-            }
-        } else if self.map_prop(MapTarget::Sheet, "color-list") == rainbow {
-            return;
-        } else {
-            self.mark();
-        }
-        let sheet = &mut self.doc.sheets[self.index];
-        if let Some(p) = sheet.pointer_mut("/style/properties").and_then(Value::as_object_mut) {
-            p.insert("color-list".into(), json!(rainbow));
-        }
-        if k.is_none() {
-            sheet.as_object_mut().unwrap().remove("branchbookPalette");
-            self.canvas.palette = 0;
-        }
     }
 
     fn map_update_property(&mut self, target: MapTarget, key: &str, value: &str) {

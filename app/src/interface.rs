@@ -1,3 +1,4 @@
+use crate::shortcuts::{Bindings, Command as Shortcut};
 use crate::{
     canvas::Action,
     editor::{descend, text, Editor, LeftPanel, Panel},
@@ -79,9 +80,6 @@ impl ChromePalette {
 
 fn icons() -> FontFamily {
     FontFamily::Name("lucide".into())
-}
-pub(crate) fn shortcut(mac: &'static str, other: &'static str) -> &'static str {
-    if cfg!(target_os = "macos") { mac } else { other }
 }
 pub(crate) fn font_definitions() -> FontDefinitions {
     static FONTS: std::sync::OnceLock<FontDefinitions> = std::sync::OnceLock::new();
@@ -269,6 +267,64 @@ fn popup(ui: &Ui, trigger: &Response, above: bool, width: f32, body: impl FnOnce
             ui.set_min_width(width);
             body(ui);
         });
+}
+
+fn recent_menu(ui: &mut Ui) {
+    use crate::workspace::OpenTarget;
+    use std::path::PathBuf;
+    let row = menu_item(ui, Some('\u{e0cd}'), "最近打开", Some("›"), true);
+    let id = row.id.with("recent-files");
+    let ctx = ui.ctx().clone();
+    let now = ctx.input(|i|i.time);
+    let hovered = row.hovered() || row.clicked();
+    let until = ctx.data(|d|d.get_temp::<f64>(id)).unwrap_or(0.);
+    if !hovered && now >= until {return;}
+    let paths = ctx.data(|d| d.get_temp::<Vec<PathBuf>>(Id::new("recent-paths"))).unwrap_or_default();
+    let area = Area::new(id.with("list"))
+        .order(Order::Foreground)
+        .movable(false)
+        .fixed_pos(row.rect.right_top()+vec2(4.,-6.))
+        .show(&ctx, |ui| {
+            Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_width(314.);
+                ui.spacing_mut().item_spacing.y=2.;
+                if paths.is_empty() {ui.weak("暂无最近打开的文件");}
+                ScrollArea::vertical().max_height((ctx.screen_rect().height()-105.).min(480.)).show(ui, |ui| {
+                    for path in &paths {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
+                        let response = response.on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(path.display().to_string());
+                        let p = ChromePalette::of(ui);
+                        if response.hovered() {ui.painter().rect_filled(r,6.,p.menu_hover);}
+                        let parent = path.parent().map(|p|p.display().to_string()).unwrap_or_default();
+                        let parent = parent.strip_prefix(r"\\?\").unwrap_or(parent.as_str());
+                        for (line, y, size, col) in [(name.as_ref(),3.,13.,p.ink),(parent,21.,11.,p.muted)] {
+                            let mut job=egui::text::LayoutJob::simple_singleline(line.to_owned(),FontId::proportional(size),col);
+                            job.wrap.max_rows=1;
+                            job.wrap.break_anywhere=true;
+                            job.wrap.max_width=r.width()-16.;
+                            ui.painter().galley(r.min+vec2(8.,y),ui.painter().layout_job(job),col);
+                        }
+                        let target = if response.middle_clicked() { Some(OpenTarget::Background) }
+                            else if response.secondary_clicked() { Some(OpenTarget::Foreground) }
+                            else if response.clicked() { Some(OpenTarget::Current) } else { None };
+                        if let Some(target) = target {
+                            ctx.data_mut(|d|d.insert_temp(Id::new("open-recent"), (path.clone(),target)));
+                            ctx.memory_mut(|m|m.close_popup());
+                        }
+                    }
+                });
+                ui.separator();
+                ui.small("左键 当前标签  ·  右键 前台新标签  ·  中键 后台新标签");
+            });
+        });
+    // Let the pointer cross the small gap without losing the submenu.
+    if hovered || ctx.pointer_hover_pos().is_some_and(|p|area.response.rect.expand(5.).contains(p)) {
+        ctx.data_mut(|d|d.insert_temp(id,now+0.24));
+    } else {
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
 }
 
 fn caption(ui: &mut Ui, text: &str, limit: f32, selected: bool, chevron: bool) -> Response {
@@ -578,6 +634,45 @@ mod chrome_tests {
     }
 
     #[test]
+    fn recent_submenu_opens_on_hover_and_distinguishes_three_buttons() {
+        use crate::workspace::OpenTarget;
+        use std::path::PathBuf;
+        for (button, target) in [
+            (PointerButton::Primary,OpenTarget::Current),
+            (PointerButton::Secondary,OpenTarget::Foreground),
+            (PointerButton::Middle,OpenTarget::Background),
+        ] {
+            let ctx = Context::default();
+            style(&ctx);
+            let file = PathBuf::from("example.xmind");
+            ctx.data_mut(|d| d.insert_temp(Id::new("recent-paths"), vec![file.clone()]));
+            let frame = |events| ctx.run(RawInput {
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1024.,768.))),
+                events,..Default::default()
+            }, |ctx| {
+                CentralPanel::default().show(ctx,|ui| {
+                    ui.set_width(260.);
+                    recent_menu(ui);
+                });
+            });
+            frame(vec![]);
+            let hover = pos2(60.,20.);
+            frame(vec![Event::PointerMoved(hover)]);
+            let output = frame(vec![Event::PointerMoved(hover)]);
+            let pos = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text()=="example.xmind" => Some(t.pos+t.galley.size()*0.5),
+                _=>None,
+            }).expect("hover opens recent list");
+            frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true,false] {
+                frame(vec![Event::PointerMoved(pos),Event::PointerButton{pos,button,pressed,modifiers:Modifiers::NONE}]);
+            }
+            let request=ctx.data(|d|d.get_temp::<(PathBuf,OpenTarget)>(Id::new("open-recent")));
+            assert_eq!(request,Some((file,target)));
+        }
+    }
+
+    #[test]
     fn macos_shortcut_glyphs_and_long_menu_rows_render_within_bounds() {
         let ctx = Context::default();
         style(&ctx);
@@ -633,6 +728,7 @@ fn subhead(ui: &mut Ui, name: &str) {
 }
 impl Editor {
     fn command_bar(&mut self, ctx: &Context) {
+        let keys = Bindings::current(ctx);
         let p = ChromePalette::new(self.dark_mode);
         let width = ctx.screen_rect().width();
         let native_inset = if cfg!(target_os = "macos") { 84.0 } else { 0.0 };
@@ -673,34 +769,35 @@ impl Editor {
                         let doc_btn = caption(ui, &doc_label, title_cap, false, true)
                             .on_hover_text(format!("{} · 文件与历史记录", title));
                         popup(ui, &doc_btn, false, 260., |ui| {
-                            if menu_item(ui, Some('\u{e140}'), "新建导图", Some("⌘N"), true).clicked() { self.new_doc(); }
+                            if menu_item(ui, Some('\u{e140}'), "新建导图", keys.hint(Shortcut::New).as_deref(), true).clicked() { self.new_doc(); }
                             if menu_item(ui, Some('\u{e063}'), "从模板新建…", None, true).clicked() { ctx.data_mut(|d| d.insert_temp(egui::Id::new("open-templates"), true)); }
-                            if menu_item(ui, Some('\u{e140}'), "新建标签页", Some("⌘T"), true).clicked() { ctx.data_mut(|d| d.insert_temp(egui::Id::new("new-tab"), true)); }
-                            if menu_item(ui, Some('\u{e0cd}'), "打开…", Some("⌘O"), true).clicked() { self.open(); }
+                            if menu_item(ui, Some('\u{e140}'), "新建标签页", keys.hint(Shortcut::NewTab).as_deref(), true).clicked() { ctx.data_mut(|d| d.insert_temp(egui::Id::new("new-tab"), true)); }
+                            if menu_item(ui, Some('\u{e0cd}'), "打开…", keys.hint(Shortcut::Open).as_deref(), true).clicked() { self.open(); }
+                            recent_menu(ui);
                             if menu_item(ui, Some('\u{e0cd}'), "导入 Markdown / OPML / FreeMind…", None, true).clicked() { self.import_external(); }
-                            if menu_item(ui, Some('\u{e150}'), "保存", Some("⌘S"), true).clicked() { self.save(false); }
-                            if menu_item(ui, Some('\u{e150}'), "另存为…", Some("⇧⌘S"), true).clicked() { self.save(true); }
+                            if menu_item(ui, Some('\u{e150}'), "保存", keys.hint(Shortcut::Save).as_deref(), true).clicked() { self.save(false); }
+                            if menu_item(ui, Some('\u{e150}'), "另存为…", keys.hint(Shortcut::SaveAs).as_deref(), true).clicked() { self.save(true); }
                             menu_sep(ui);
-                            if menu_item(ui, Some('\u{e154}'), "查找与替换…", Some("⌘F"), true).clicked() { self.toggle_search(); }
+                            if menu_item(ui, Some('\u{e154}'), "查找与替换…", keys.hint(Shortcut::Search).as_deref(), true).clicked() { self.toggle_search(); }
                             if menu_item(ui, Some('\u{e132}'), "重命名画布…", None, true).clicked() { self.field("画布名称"); }
                             let mode_label = ctx.data(|d| d.get_temp::<String>(Id::new("theme-label"))).unwrap_or_else(|| if self.dark_mode { "深色".into() } else { "浅色".into() });
                             if menu_item(ui, Some('\u{e157}'), &format!("外观：{mode_label}"), None, true).clicked() {
                                 ctx.data_mut(|d| d.insert_temp(Id::new("cycle-theme"), true));
                             }
-                            if menu_item(ui, Some('\u{e157}'), "偏好设置…", Some("⌘,"), true).clicked() {
+                            if menu_item(ui, Some('\u{e157}'), "偏好设置…", keys.hint(Shortcut::Settings).as_deref(), true).clicked() {
                                 ctx.data_mut(|d| d.insert_temp(Id::new("open-settings"), true));
                             }
                             menu_sep(ui);
-                            for (back, text, sc) in [(true, "撤销", "⌘Z"), (false, "重做", "⇧⌘Z")] {
-                                if menu_item(ui, Some(if back { '\u{e2a0}' } else { '\u{e29f}' }), text, Some(sc), self.history_available(back)).clicked() { self.history(back); }
+                            for (back, text, sc) in [(true, "撤销", Shortcut::Undo), (false, "重做", Shortcut::Redo)] {
+                                if menu_item(ui, Some(if back { '\u{e2a0}' } else { '\u{e29f}' }), text, keys.hint(sc).as_deref(), self.history_available(back)).clicked() { self.history(back); }
                             }
                         });
 
                         divider(ui, 16.);
-                        if tool(ui, '\u{e2a0}', "", "撤销 (⌘Z)", false, self.history_available(true)).clicked() { self.history(true); }
-                        if tool(ui, '\u{e29f}', "", "重做 (⇧⌘Z)", false, self.history_available(false)).clicked() { self.history(false); }
+                        if tool(ui, '\u{e2a0}', "", &keys.tip(Shortcut::Undo,"撤销"), false, self.history_available(true)).clicked() { self.history(true); }
+                        if tool(ui, '\u{e29f}', "", &keys.tip(Shortcut::Redo,"重做"), false, self.history_available(false)).clicked() { self.history(false); }
                         if left_rect.width() >= 250.0 {
-                            if tool(ui, '\u{e154}', "", "查找与替换 (⌘F)", self.left == LeftPanel::Search, true).clicked() {
+                            if tool(ui, '\u{e154}', "", &keys.tip(Shortcut::Search,"查找与替换"), self.left == LeftPanel::Search, true).clicked() {
                                 self.toggle_search();
                             }
                         }
@@ -708,16 +805,16 @@ impl Editor {
                             divider(ui, 16.);
                             let more = tool(ui, '\u{e0ba}', "", "导图操作", false, true);
                             popup(ui, &more, false, 150., |ui| {
-                                if menu_item(ui, Some('\u{e140}'), "子主题", Some("Tab"), true).clicked() { self.apply(Action::Child(self.selected.clone())); }
-                                if menu_item(ui, Some('\u{e140}'), "同级主题", Some("Return"), true).clicked() { self.apply(Action::Sibling(self.selected.clone())); }
-                                if menu_item(ui, Some('\u{e140}'), "自由主题", None, true).clicked() { self.apply(Action::Float(0., 155.)); }
+                                if menu_item(ui, Some('\u{e140}'), "子主题", keys.hint(Shortcut::Child).as_deref(), true).clicked() { self.apply(Action::Child(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e140}'), "同级主题", keys.hint(Shortcut::Sibling).as_deref(), true).clicked() { self.apply(Action::Sibling(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e140}'), "自由主题", keys.hint(Shortcut::Floating).as_deref(), true).clicked() { self.apply(Action::Float(0., 155.)); }
                                 menu_sep(ui);
-                                if menu_item(ui, Some('\u{e429}'), "联系线", None, true).clicked() { self.relation(); }
-                                if menu_item(ui, Some('\u{e36d}'), "概要", None, range).clicked() { self.structure("summary"); }
-                                if menu_item(ui, Some('\u{e1ca}'), "外框", None, range).clicked() { self.structure("boundary"); }
-                                if menu_item(ui, Some('\u{e439}'), "专区", None, self.can_begin_zone()).clicked() { self.begin_zone(); }
-                                if menu_item(ui, Some('\u{e182}'), "标签", None, true).clicked() { self.field("标签"); }
-                                if menu_item(ui, Some('\u{e1cf}'), "任务", None, true).clicked() { self.open_task(); }
+                                if menu_item(ui, Some('\u{e429}'), "联系线", keys.hint(Shortcut::Relation).as_deref(), true).clicked() { self.relation(); }
+                                if menu_item(ui, Some('\u{e36d}'), "概要", keys.hint(Shortcut::Summary).as_deref(), range).clicked() { self.structure("summary"); }
+                                if menu_item(ui, Some('\u{e1ca}'), "外框", keys.hint(Shortcut::Boundary).as_deref(), range).clicked() { self.structure("boundary"); }
+                                if menu_item(ui, Some('\u{e439}'), "专区", keys.hint(Shortcut::Zone).as_deref(), self.can_begin_zone()).clicked() { self.begin_zone(); }
+                                if menu_item(ui, Some('\u{e182}'), "标签", keys.hint(Shortcut::Label).as_deref(), true).clicked() { self.field("标签"); }
+                                if menu_item(ui, Some('\u{e1cf}'), "任务", keys.hint(Shortcut::Task).as_deref(), true).clicked() { self.open_task(); }
                                 if menu_item(ui, Some('\u{e132}'), "备注", None, true).clicked() { self.field("备注"); }
                             });
                         }
@@ -729,27 +826,27 @@ impl Editor {
                     ui.scope_builder(UiBuilder::new().max_rect(center_rect), |ui| {
                         ui.spacing_mut().item_spacing = vec2(2., 0.);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            if tool(ui, '\u{e429}', "", "联系线", self.rel.is_some(), true).clicked() { self.relation(); }
-                            if tool(ui, '\u{e36d}', "", "概要", false, range).clicked() { self.structure("summary"); }
-                            if tool(ui, '\u{e1ca}', "", "外框", false, range).clicked() { self.structure("boundary"); }
-                            if tool(ui, '\u{e439}', "", "专区", self.zone_active(), self.can_begin_zone()).clicked() { self.begin_zone(); }
-                            if tool(ui, '\u{e182}', "", "标签", self.panel == Panel::Notes && self.field == "标签", true).clicked() { self.field("标签"); }
-                            if tool(ui, '\u{e1cf}', "", "任务", self.left == LeftPanel::Task, true).clicked() { self.open_task(); }
+                            if tool(ui, '\u{e429}', "", &keys.tip(Shortcut::Relation,"联系线"), self.rel.is_some(), true).clicked() { self.relation(); }
+                            if tool(ui, '\u{e36d}', "", &keys.tip(Shortcut::Summary,"概要"), false, range).clicked() { self.structure("summary"); }
+                            if tool(ui, '\u{e1ca}', "", &keys.tip(Shortcut::Boundary,"外框"), false, range).clicked() { self.structure("boundary"); }
+                            if tool(ui, '\u{e439}', "", &keys.tip(Shortcut::Zone,"专区"), self.zone_active(), self.can_begin_zone()).clicked() { self.begin_zone(); }
+                            if tool(ui, '\u{e182}', "", &keys.tip(Shortcut::Label,"标签"), self.panel == Panel::Notes && self.field == "标签", true).clicked() { self.field("标签"); }
+                            if tool(ui, '\u{e1cf}', "", &keys.tip(Shortcut::Task,"任务"), self.left == LeftPanel::Task, true).clicked() { self.open_task(); }
                             let insert = insert_button(ui);
                             popup(ui, &insert, false, 176., |ui| {
-                                if menu_item(ui, Some('\u{e140}'), "子主题", Some("Tab"), true).clicked() { self.apply(Action::Child(self.selected.clone())); }
-                                if menu_item(ui, Some('\u{e140}'), "同级主题", Some("Return"), true).clicked() { self.apply(Action::Sibling(self.selected.clone())); }
-                                if menu_item(ui, Some('\u{e140}'), "自由主题", None, true).clicked() {
+                                if menu_item(ui, Some('\u{e140}'), "子主题", keys.hint(Shortcut::Child).as_deref(), true).clicked() { self.apply(Action::Child(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e140}'), "同级主题", keys.hint(Shortcut::Sibling).as_deref(), true).clicked() { self.apply(Action::Sibling(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e140}'), "自由主题", keys.hint(Shortcut::Floating).as_deref(), true).clicked() {
                                     let n = self.sheet()["rootTopic"]["children"]["detached"].as_array().map_or(0, Vec::len);
                                     self.apply(Action::Float(0., 155. + n as f32 * 58.));
                                 }
-                                if menu_item(ui, Some('\u{e077}'), "标注", None, true).clicked() { self.apply(Action::AddCallout(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e077}'), "标注", keys.hint(Shortcut::Callout).as_deref(), true).clicked() { self.apply(Action::AddCallout(self.selected.clone())); }
                                 menu_sep(ui);
-                                if menu_item(ui, Some('\u{e0f0}'), "本地图片…", None, true).clicked() { self.insert_local_image(); }
-                                if menu_item(ui, Some('\u{e130}'), "附件…", None, true).clicked() { self.attach_file(); }
-                                if menu_item(ui, Some('\u{e105}'), "超链接…", None, true).clicked() { self.field("超链接"); }
-                                if menu_item(ui, Some('\u{e164}'), "公式 (LaTeX)…", None, true).clicked() { self.field("公式"); }
-                                if menu_item(ui, Some('\u{e132}'), "备注…", None, true).clicked() { self.field("备注"); }
+                                if menu_item(ui, Some('\u{e0f0}'), "本地图片…", keys.hint(Shortcut::Image).as_deref(), true).clicked() { self.insert_local_image(); }
+                                if menu_item(ui, Some('\u{e130}'), "附件…", keys.hint(Shortcut::Attachment).as_deref(), true).clicked() { self.attach_file(); }
+                                if menu_item(ui, Some('\u{e105}'), "超链接…", keys.hint(Shortcut::Link).as_deref(), true).clicked() { self.field("超链接"); }
+                                if menu_item(ui, Some('\u{e164}'), "公式 (LaTeX)…", keys.hint(Shortcut::Formula).as_deref(), true).clicked() { self.field("公式"); }
+                                if menu_item(ui, Some('\u{e132}'), "备注…", keys.hint(Shortcut::Notes).as_deref(), true).clicked() { self.field("备注"); }
                             });
                             let freeform = self.is_freeform();
                             let free_tip = if freeform {
@@ -774,12 +871,12 @@ impl Editor {
                 ui.scope_builder(UiBuilder::new().max_rect(right_rect), |ui| {
                     ui.spacing_mut().item_spacing = vec2(2., 0.);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if tool(ui, '\u{e157}', "", &format!("偏好设置 ({})", shortcut("⌘,", "Ctrl+,")), false, true).clicked() {
+                        if tool(ui, '\u{e157}', "", &keys.tip(Shortcut::Settings,"偏好设置"), false, true).clicked() {
                             ctx.data_mut(|d| d.insert_temp(Id::new("open-settings"), true));
                         }
                         for (panel, glyph, name) in [(Panel::Format, '\u{e435}', "格式"), (Panel::Markers, '\u{e167}', "标记与贴纸")] {
                             let active = self.panel == panel;
-                            if tool(ui, glyph, "", name, active, true).clicked() {
+                            if tool(ui, glyph, "", &keys.tip(if panel == Panel::Format {Shortcut::Format} else {Shortcut::Markers},name), active, true).clicked() {
                                 let close = active && (panel != Panel::Markers || self.marker_tab == 0);
                                 self.panel = if close { Panel::None } else { panel };
                                 if panel == Panel::Markers { self.marker_tab = 0; }
@@ -827,6 +924,7 @@ impl Editor {
     }
 
     fn footer(&mut self, ctx: &Context) {
+        let keys = Bindings::current(ctx);
         let p = ChromePalette::new(self.dark_mode);
         let width = ctx.screen_rect().width();
         TopBottomPanel::bottom("editor-statusbar")
@@ -897,12 +995,12 @@ impl Editor {
                             });
                         });
                     });
-                    if tool(ui, '\u{e140}', "", "新建画布", false, true).clicked() { self.add_sheet(); }
+                    if tool(ui, '\u{e140}', "", &keys.tip(Shortcut::AddSheet,"新建画布"), false, true).clicked() { self.add_sheet(); }
 
                     // Right side: Xmind-style Topic Count | Zoom | View Toggles (Map, Outliner, Gantt, Focus, Slide)
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let slides = self.panel == Panel::Slide;
-                        if tool(ui, '\u{e489}', "", "演说预览", slides, true).clicked() {
+                        if tool(ui, '\u{e489}', "", &keys.tip(Shortcut::Slides,"演说预览"), slides, true).clicked() {
                             if slides {
                                 self.panel = Panel::None;
                             } else {
@@ -911,39 +1009,39 @@ impl Editor {
                                 self.gantt = false;
                             }
                         }
-                        if tool(ui, '\u{e256}', "", "专注模式", self.focus, true).clicked() {
+                        if tool(ui, '\u{e256}', "", &keys.tip(Shortcut::Focus,"专注模式"), self.focus, true).clicked() {
                             self.focus = true;
                             self.zen_started = Some(std::time::Instant::now());
                         }
-                        if tool(ui, '\u{e07d}', "", "甘特图", self.gantt, true).clicked() {
+                        if tool(ui, '\u{e07d}', "", &keys.tip(Shortcut::Gantt,"甘特图"), self.gantt, true).clicked() {
                             self.gantt = true;
                             self.outline = false;
                             self.edit = None;
                             if self.panel == Panel::Slide { self.panel = Panel::None; }
                         }
-                        if tool(ui, '\u{e10b}', "", "大纲", self.outline, true).clicked() {
+                        if tool(ui, '\u{e10b}', "", &keys.tip(Shortcut::Outline,"大纲"), self.outline, true).clicked() {
                             self.outline = true;
                             self.gantt = false;
                             self.edit = None;
                             if self.panel == Panel::Slide { self.panel = Panel::None; }
                         }
-                        if tool(ui, '\u{e379}', "", "导图", !self.outline && !self.gantt && !slides, true).clicked() {
+                        if tool(ui, '\u{e379}', "", &keys.tip(Shortcut::Map,"导图"), !self.outline && !self.gantt && !slides, true).clicked() {
                             self.outline = false;
                             self.gantt = false;
                             if self.panel == Panel::Slide { self.panel = Panel::None; }
                         }
                         divider(ui, 12.);
                         let pct = self.canvas.zoom * 100.;
-                        if ui.add(Button::new(RichText::new("＋").size(12.).color(p.muted)).frame(false)).on_hover_text("放大 (⌘+)").clicked() {
+                        if ui.add(Button::new(RichText::new("＋").size(12.).color(p.muted)).frame(false)).on_hover_text(&keys.tip(Shortcut::ZoomIn,"放大")).clicked() {
                             self.zoom_step(true);
                         }
                         let zoom = caption(ui, &format!("{pct:.0}%"), 44., false, false).on_hover_text("缩放");
                         popup(ui, &zoom, true, 136., |ui| {
-                            for (up, label, sc, enabled) in [(true, "放大", "⌘+", pct < 500.), (false, "缩小", "⌘-", pct > 10.)] {
-                                if menu_item(ui, None, label, Some(sc), enabled).clicked() { self.zoom_step(up); }
+                            for (up, label, sc, enabled) in [(true, "放大", Shortcut::ZoomIn, pct < 500.), (false, "缩小", Shortcut::ZoomOut, pct > 10.)] {
+                                if menu_item(ui, None, label, keys.hint(sc).as_deref(), enabled).clicked() { self.zoom_step(up); }
                             }
                             menu_sep(ui);
-                            if menu_item(ui, Some('\u{e256}'), "适应画布", Some("⌘0"), true).clicked() { self.outline = false; self.canvas.fit(); }
+                            if menu_item(ui, Some('\u{e256}'), "适应画布", keys.hint(Shortcut::Fit).as_deref(), true).clicked() { self.outline = false; self.canvas.fit(); }
                             menu_sep(ui);
                             for stop in [10, 20, 50, 80, 100, 120, 150, 200, 300, 400, 500] {
                                 if menu_check(ui, &format!("{stop}%"), (pct - stop as f32).abs() < 0.01).clicked() {
@@ -953,7 +1051,7 @@ impl Editor {
                                 }
                             }
                         });
-                        if ui.add(Button::new(RichText::new("－").size(12.).color(p.muted)).frame(false)).on_hover_text("缩小 (⌘-)").clicked() {
+                        if ui.add(Button::new(RichText::new("－").size(12.).color(p.muted)).frame(false)).on_hover_text(&keys.tip(Shortcut::ZoomOut,"缩小")).clicked() {
                             self.zoom_step(false);
                         }
                         divider(ui, 12.);
