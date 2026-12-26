@@ -871,36 +871,20 @@ fn render_scene_page(
     for n in &scene.nodes {
         pb.draw_node_shape(n);
 
-        let mut content = n.rect.shrink2(n.pad);
         if let (Some(member), Some(slot)) = (&n.image_member, n.image_slot) {
             let bg = if n.fill.a() > 128 { n.fill } else { scene.paper };
             pb.embed_image(doc, member, slot, bg);
-            // Adjust text content box away from image slot
-            if (slot.center().x - n.rect.center().x).abs() > (slot.center().y - n.rect.center().y).abs() {
-                if slot.center().x < n.rect.center().x {
-                    content.min.x = (slot.right() + 8.0).min(content.max.x);
-                } else {
-                    content.max.x = (slot.left() - 8.0).max(content.min.x);
-                }
-            } else if slot.center().y < n.rect.center().y {
-                content.min.y = (slot.bottom() + 8.0).min(content.max.y);
-            } else {
-                content.max.y = (slot.top() - 8.0).max(content.min.y);
-            }
         }
-
-        let line_h = n.font * 1.25;
+        let content = n.title_slot;
         let line_count = n.wrapped_lines.len().max(1);
-        let extra_meta_h = if n.equation.is_some() || !n.labels.is_empty() {
-            16.0
-        } else {
-            0.0
-        };
-        let total_text_h = line_count as f32 * line_h + extra_meta_h;
-        let top_y = content.center().y - total_text_h * 0.5;
+        let line_h = content.height() / line_count as f32;
+        let top_y = content.top();
 
         for (idx, line) in n.wrapped_lines.iter().enumerate() {
             let (lw, asc, desc) = fonts.measure_line(line, n.font, &n.font_family, &n.cjk_font);
+            // The PDF outline font can have different advances from egui's raster font.
+            let scale = (content.width() / lw.max(0.01)).min(1.);
+            let (lw, asc, desc) = (lw * scale, asc * scale, desc * scale);
             let x_left = match n.align {
                 egui::Align::Min => content.left(),
                 egui::Align::Max => content.right() - lw,
@@ -915,7 +899,7 @@ fn render_scene_page(
                 line,
                 tx,
                 ty,
-                n.font,
+                n.font * scale,
                 n.fg,
                 n.bold,
                 n.italic,
@@ -934,7 +918,7 @@ fn render_scene_page(
             }
         }
 
-        if extra_meta_h > 0.0 {
+        if n.equation.is_some() || !n.labels.is_empty() {
             let mut meta_parts = Vec::new();
             if let Some(eq) = &n.equation {
                 meta_parts.push(eq.as_str());
@@ -946,15 +930,16 @@ fn render_scene_page(
             if !meta.is_empty() {
                 let meta_size = 11.0;
                 let (mw, asc, desc) = fonts.measure_line(&meta, meta_size, "", "");
-                let mx = pb.px(content.center().x - mw * 0.5);
+                let scale = (content.width() / mw.max(0.01)).min(1.);
+                let mx = pb.px(content.center().x - mw * scale * 0.5);
                 let my_center = top_y + line_count as f32 * line_h + 8.0;
-                let my = pb.py(my_center + (asc + desc) * 0.5);
+                let my = pb.py(my_center + (asc + desc) * scale * 0.5);
                 pb.draw_text_line(
                     fonts,
                     &meta,
                     mx,
                     my,
-                    meta_size,
+                    meta_size * scale,
                     n.fg.gamma_multiply(0.85),
                     false,
                     false,

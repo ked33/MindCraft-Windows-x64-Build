@@ -447,7 +447,7 @@ impl Editor {
         );
         rule(ui);
         ui.label(RichText::new("主题显示").strong());
-        let uniform = self.root()["style"]["properties"]["alignment-by-level"] == "actived";
+        let uniform = crate::canvas::uniform_topic_widths(self.sheet());
         if map_switch(ui, "统一同级主题长度", uniform) {
             self.map_root_style("alignment-by-level", if uniform { "inactived" } else { "actived" });
         }

@@ -459,13 +459,19 @@ pub fn to_svg(ctx: &egui::Context, sheet: &Value, layout: usize, palette: usize)
                 ));
             }
         }
-        let lines: Vec<&str> = n.title.lines().collect();
-        let line_h = n.font * 1.2;
-        let start_y = r.center().y - ((lines.len().saturating_sub(1) as f32) * line_h * 0.5) + n.font * 0.35;
-        for (li, line) in lines.iter().enumerate() {
+        let slot = n.title_slot;
+        let (x, anchor) = match n.align {
+            egui::Align::Min => (slot.left(), "start"),
+            egui::Align::Center => (slot.center().x, "middle"),
+            egui::Align::Max => (slot.right(), "end"),
+        };
+        let line_h = slot.height() / n.wrapped_lines.len().max(1) as f32;
+        for (i, (line, width)) in n.wrapped_lines.iter().zip(&n.line_widths).enumerate() {
+            if line.is_empty() || *width <= 0. { continue; }
+            let y = slot.top() + (i as f32 + 0.5) * line_h + n.font * 0.35;
             svg.push_str(&format!(
-                "<text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"middle\" font-size=\"{:.1}\" font-family=\"sans-serif\" fill=\"{}\">{}</text>\n",
-                r.center().x, start_y + li as f32 * line_h, n.font, hex_color(n.fg), xml_escape(line)
+                "<text x=\"{x:.2}\" y=\"{y:.2}\" text-anchor=\"{anchor}\" textLength=\"{width:.2}\" lengthAdjust=\"spacingAndGlyphs\" font-size=\"{:.1}\" font-family=\"sans-serif\" fill=\"{}\">{}</text>\n",
+                n.font, hex_color(n.fg), xml_escape(line)
             ));
         }
     }

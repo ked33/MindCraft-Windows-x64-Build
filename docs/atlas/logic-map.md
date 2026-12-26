@@ -68,6 +68,8 @@
 - `canvas::tests::every_branch_option_in_the_inspector_is_handled_by_the_painter` walks `BRANCHES` / `ENDPOINTS` / `PATTERNS` and fails if a menu entry has no painter branch or paints nothing — the guard against "点了没反应".
 
 ## Performance Layout Cache & Painless Export (M1)
+- `canvas.rs` and `map_inspector.rs` resolve the same inherited `alignment-by-level` property. `topic_layout.rs` sizes each topic from visible glyphs, including simulated bold, metadata and image slots. Automatic titles wrap at 300 map units. Manual widths reserve room for the shape and any side image.
+- The map stores styled layout jobs with explicit display line breaks. Zoom changes can rasterize glyphs again without changing the lines. Inline editing and SVG/PDF export use the same title slot. The raw document title is unchanged.
 - `canvas.rs` owns `Map` / `Node` / `Summary` / `Boundary` / `TopicImage` (no `'a` borrow) and caches the built `Map` (plus `id_index` and precomputed `boundaries`) on `Canvas::layout_cache` keyed by `(hash_value(sheet), layout, palette, dark_paper, fonts::generation(ctx), pixels_per_point)`.
 - **Drag-restore invariant**: `Canvas::show_with_selection` temporarily moves `map.nodes[j].rect` during live drag preview, recording original rects in `saved_rects` and restoring them before putting `LayoutCache` back at frame end.
 - `Canvas::cached_map_for` lets `floating_sibling_position`, `visible_ids`, and `navigation.rs` reuse the cached `Map` without rebuilding.
@@ -83,5 +85,5 @@
 - **Bidirectional `.md` Sync (`md_sync.rs`, `editor.rs`, `interface.rs`)**: Opening `.md`/`.markdown` preserves YAML frontmatter (`split_frontmatter`), writes back in-place on `⌘S` (`write_markdown_back`), and polls every 1s (`poll_markdown_sync`) to auto-reload clean external edits or surface a conflict modal when dirty.
 
 ## Inline Rich Text, Markdown Notes & Cross-Platform Parity (M4)
-- **Inline Rich Text & Markdown Notes (`rich_text.rs`, `canvas.rs`, `topic_inspector.rs`, `interface.rs`)**: `rich_text::parse_inline` parses `==highlight==`, `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, and `{#RRGGBB|text}` into `LayoutJob` runs while `strip_inline_markup` keeps SVG/PDF exports clean; `Panel::Notes` offers `编辑` | `Markdown 预览` (`render_markdown_notes`).
+- **Inline Rich Text & Markdown Notes (`rich_text.rs`, `canvas.rs`, `topic_inspector.rs`, `interface.rs`)** uses `rich_text::parse_inline` to convert `==highlight==`, `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``, and `{#RRGGBB|text}` into `LayoutJob` runs. SVG and PDF use the resulting plain rows. `Panel::Notes` offers `编辑` | `Markdown 预览` (`render_markdown_notes`).
 - **Windows / Linux Parity (`library.rs`, `interface.rs`, `.github/workflows/{ci,release}.yml`)**: Non-macOS targets skip the 50pt traffic-light offset and use `Ctrl+` shortcut hints; CI & Release workflows cover `macos-latest`, `ubuntu-latest`, and `windows-latest`.

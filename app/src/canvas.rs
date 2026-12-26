@@ -4,7 +4,10 @@ use eframe::egui::{self, pos2, vec2, Color32 as Color, FontId, Painter, Pos2, Re
 use serde_json::Value;
 use std::collections::HashMap;
 use std::ops::RangeInclusive;
-use std::sync::Arc;
+use topic_layout::{Metadata, TopicText};
+
+#[path = "topic_layout.rs"]
+mod topic_layout;
 
 #[path = "navigation.rs"]
 mod navigation;
@@ -319,6 +322,10 @@ fn child_range(text: &str, count: usize) -> Option<RangeInclusive<usize>> {
     (a <= b && b < count).then_some(a..=b)
 }
 
+pub(crate) fn uniform_topic_widths(sheet: &Value) -> bool {
+    Style::new(&sheet["theme"], "centralTopic", &sheet["rootTopic"]).text("alignment-by-level") == "actived"
+}
+
 struct Summary { index: usize, range: RangeInclusive<usize>, stroke: Stroke }
 
 struct Node {
@@ -326,10 +333,11 @@ struct Node {
     markers: Vec<String>, detached_owner: Option<usize>,
     parent: Option<usize>, kids: Vec<usize>, end: usize,
     side: f32, depth: usize, accent: Color, fill: Color, rect: Rect, span: f32,
-    font: f32, wrap: f32, pad: Vec2, labels: String, note: bool, cjk_font: String,
+    font: f32, pad: Vec2, labels: String, note: bool, cjk_font: String,
+    title_text: TopicText, meta: Metadata,
     image: Option<TopicImage>,
     fg: Color, bold: bool, italic: bool, underline: bool, strike: bool, font_family: String,
-    align: egui::Align, transform: String, endpoint: String, shape: String, line_class: String, line_pattern: String,
+    align: egui::Align, endpoint: String, shape: String, line_class: String, line_pattern: String,
     border_pattern: String, compact: bool, classic: bool, line: Stroke, border: Stroke,
     summary: bool, summaries: Vec<Summary>,
     callout: bool, callouts: Vec<usize>,
@@ -338,6 +346,7 @@ struct Node {
 }
 impl Node {
     fn id(&self) -> &str { &self.id }
+    #[cfg(test)]
     fn title(&self) -> &str { if self.raw_title.is_empty() { "未命名主题" } else { &self.raw_title } }
     fn folded(&self) -> bool { self.folded }
     fn can_fold(&self) -> bool { self.can_fold }
@@ -347,27 +356,9 @@ impl Node {
     }
     fn anchor_y(&self) -> f32 { if self.shape=="underline" {self.rect.bottom()} else {self.rect.center().y} }
 
-    fn galley(&self, p: &Painter, z: f32) -> Arc<egui::Galley> {
-        let primary_family = crate::fonts::ensure_family(p.ctx(), &self.font_family)
-            .unwrap_or_else(||crate::fonts::document_default(p.ctx()));
-        let cjk_override = if !self.cjk_font.is_empty() {
-            crate::fonts::ensure_family(p.ctx(), &self.cjk_font)
-        } else {
-            None
-        };
-        let format = egui::TextFormat {
-            font_id: FontId::new(self.font*z, primary_family), color: self.fg, italics: self.italic,
-            underline: if self.underline {Stroke::new(z,self.fg)} else {Stroke::NONE},
-            strikethrough: if self.strike {Stroke::new(z,self.fg)} else {Stroke::NONE},
-            ..Default::default()
-        };
-        let mut job = egui::text::LayoutJob::default();
-        job.halign = self.align;
-        job.wrap.max_width = self.wrap*z;
-        let title:std::borrow::Cow<'_,str>=match self.transform.as_str() {"uppercase"=>self.title().to_uppercase().into(),"lowercase"=>self.title().to_lowercase().into(),_=>self.title().into()};
-        let dark_bg = self.fill.a() > 128 && (0.299 * self.fill.r() as f32 + 0.587 * self.fill.g() as f32 + 0.114 * self.fill.b() as f32) < 96.0;
-        crate::rich_text::append_to_layout_job(&mut job, &title, &format, cjk_override.as_ref(), dark_bg);
-        p.layout_job(job)
+    fn title_slot(&self, content: Rect, z: f32) -> Rect {
+        let center = content.center() - vec2(0., self.meta.size.y * z * 0.5);
+        Rect::from_center_size(center, vec2(content.width(), self.title_text.size.y * z))
     }
 }
 
@@ -402,7 +393,7 @@ impl Map {
         let mut raw_nodes: Vec<&Value> = Vec::new();
         let mut floats: Vec<(Option<usize>, &Value)> = Vec::new();
         m.collect(p, sheet, theme, root, None, None, 0, 1., INK, "centralTopic", &mut raw_nodes, &mut floats);
-        let uniform=Style::new(theme,"centralTopic",root).text("alignment-by-level")=="actived";
+        let uniform = uniform_topic_widths(sheet);
         if uniform {m.equal_widths(0);}
         m.place(0, Pos2::ZERO, &raw_nodes);
         let mut bottom = m.nodes.iter().fold(Rect::NOTHING, |b,n| b.union(n.rect.expand(if n.folded(){18.}else{4.}))).bottom();
@@ -444,7 +435,12 @@ impl Map {
     fn equal_widths(&mut self,start:usize) {
         let nodes=&mut self.nodes[start..];let mut widths=Vec::<f32>::new();
         for n in nodes.iter() {if widths.len()<=n.depth {widths.resize(n.depth+1,0.);}widths[n.depth]=widths[n.depth].max(n.rect.width());}
-        for n in nodes {n.rect.set_width(widths[n.depth]);}
+        for n in nodes {
+            let width = widths[n.depth];
+            let inset = |w| topic_layout::inset_x(&n.shape, w, n.rect.height());
+            n.pad.x += inset(width) - inset(n.rect.width());
+            n.rect.set_width(width);
+        }
     }
     fn collect<'a>(&mut self, p: &Painter, sheet: &'a Value, theme: &'a Value, v: &'a Value, parent: Option<usize>, detached_owner: Option<usize>, depth: usize, side: f32, inherited: Color, role: &str, raw_nodes: &mut Vec<&'a Value>, floats: &mut Vec<(Option<usize>, &'a Value)>) -> usize {
         let mut style = Style::new(theme, role, v);
@@ -475,9 +471,14 @@ impl Map {
         } else {
             tint(accent, 0.085)
         });
-        let (font, pad) = if role == "callout" { (12., vec2(10., 6.)) } else if classic { match role {
-            "centralTopic"=>(30.,vec2(31.,20.5)),"mainTopic"=>(18.,vec2(20.,13.5)),_=>(14.,vec2(6.,8.5)),
-        }} else { match depth {0 => (24., vec2(23., 12.)), 1 => (17., vec2(17., 9.)), _ => (15., vec2(12., 6.))} };
+        let pad = topic_layout::padding(role, self.compact, theme.is_object());
+        let font = if role == "callout" {
+            12.
+        } else if classic {
+            match role { "centralTopic" => 30., "mainTopic" => 18., _ => 14. }
+        } else {
+            match depth { 0 => 24., 1 => 17., _ => 15. }
+        };
         let font = style.length("fo:font-size").unwrap_or(font).clamp(4., 160.);
         let fg = style.color("fo:color").unwrap_or_else(|| if role == "callout" { rgb(0x3b2f00) } else if classic && own.is_none() && role=="mainTopic" {if self.dark_paper { rgb(0xe8ebf0) } else { rgb(0x333333) }} else if classic && own.is_none() && role=="subTopic" {if self.dark_paper { rgb(0xdde2eb) } else { rgb(0x0a0e16) }} else {foreground(if fill.a()<128 {if self.dark_paper { Color::from_rgb(24, 26, 32) } else { Color::WHITE }} else {fill})});
         let bold = matches!(style.text("fo:font-weight"), "bold"|"bolder") || style.get("fo:font-weight").map_or(classic && depth==0, |v| v.as_u64().or_else(|| v.as_str()?.parse().ok()).unwrap_or(0)>=600);
@@ -491,7 +492,13 @@ impl Map {
         if sheet["style"]["properties"]["multi-line-colors"]=="none" && style.color("line-color").is_none() { line.color=branch_style.color("line-color").or_else(||sheet["rootTopic"]["style"]["properties"]["line-color"].as_str().and_then(|s|Color::from_hex(s).ok())).unwrap_or(classic_line_color); }
         let border_color = style.color("border-line-color");
         let border = style.stroke("border-line-color", "border-line-width", if role == "callout" { Stroke::new(1.2_f32, rgb(0xd9a441)) } else if classic {line} else {Stroke::new(if border_color.is_some() {1_f32} else {0_f32}, accent)});
-        let wrap = v["customWidth"].as_f64().map(|w| (w as f32 - pad.x*2.).max(1.)).unwrap_or(if depth == 0 {290.} else {226.});
+        let image = TopicImage::from_topic(v);
+        let beside = image.as_ref().filter(|im| im.horizontal()).map_or(0., |im| im.size.x + 8.);
+        let custom = v["customWidth"].as_f64().filter(|w| w.is_finite() && *w > 0.)
+            .map(|w| w.min(3000.) as f32);
+        let wrap = custom.map_or(topic_layout::TITLE_MAX_WIDTH, |width| {
+            topic_layout::wrap_width(shape, width, pad, font, beside)
+        });
         let planned=v["extensions"].as_array().into_iter().flatten().find(|e|e["provider"]=="org.xmind.ui.task").and_then(|e|e["content"]["progress"].as_f64()).map(|p|format!("任务 {:.0}%",p*100.));
         let mut labels = planned.as_deref().or_else(||task_label(v)).into_iter().chain(v["labels"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect::<Vec<_>>().join(" · ");
         if sheet["topicNotesDisplay"]=="block" || (sheet["topicNotesDisplay"].is_null() && v["notesDisplay"]=="block") {
@@ -514,37 +521,66 @@ impl Map {
             Some(other) => other,
         });
         let i = self.nodes.len();
-        let markers = crate::editor::marker_sidebar::topic_markers(v).map(str::to_owned).collect();
+        let markers: Vec<_> = crate::editor::marker_sidebar::topic_markers(v).map(str::to_owned).collect();
+        let note = v["notes"].as_object().is_some_and(|o| !o.is_empty());
+        let icons = markers.len() as f32 * 17.
+            + (note as u8 + (!href.is_empty()) as u8 + has_attachment as u8) as f32 * 16.;
+        let meta = Metadata::measure(p, icons, equation.as_deref(), &labels, wrap, fg);
+        let font_family = match style.text("fo:font-family") {
+            "" | "NeverMind" if !field(sheet, "mindcraftSystemFont").is_empty() => field(sheet, "mindcraftSystemFont"),
+            family => family,
+        };
+        let cjk_font = match style.text("cjk-font-family") {
+            "" => self.cjk_font.as_str(),
+            family => family,
+        };
+        let primary = crate::fonts::ensure_family(p.ctx(), font_family)
+            .unwrap_or_else(|| crate::fonts::document_default(p.ctx()));
+        let cjk = if cjk_font.is_empty() { None } else { crate::fonts::ensure_family(p.ctx(), cjk_font) };
+        let align = match style.text("fo:text-align") {
+            "left" | "start" => egui::Align::Min,
+            "right" | "end" => egui::Align::Max,
+            _ => egui::Align::Center,
+        };
+        let italic = matches!(style.text("fo:font-style"), "italic" | "oblique");
+        let decoration = style.text("fo:text-decoration");
+        let underline = decoration.split_whitespace().any(|s| s == "underline");
+        let strike = decoration.split_whitespace().any(|s| s == "line-through");
+        let format = egui::TextFormat {
+            font_id: FontId::new(font, primary), color: fg, italics: italic,
+            underline: if underline { Stroke::new(1., fg) } else { Stroke::NONE },
+            strikethrough: if strike { Stroke::new(1., fg) } else { Stroke::NONE },
+            ..Default::default()
+        };
+        let raw_title = field(v, "title");
+        let title = if raw_title.is_empty() { "未命名主题" } else { raw_title };
+        let title: std::borrow::Cow<'_, str> = match style.text("fo:text-transform") {
+            "uppercase" => title.to_uppercase().into(),
+            "lowercase" => title.to_lowercase().into(),
+            _ => title.into(),
+        };
+        let mut job = egui::text::LayoutJob { halign: align, ..Default::default() };
+        job.wrap.max_width = wrap;
+        let dark_bg = fill.a() > 128 && (0.299 * fill.r() as f32 + 0.587 * fill.g() as f32 + 0.114 * fill.b() as f32) < 96.;
+        crate::rich_text::append_to_layout_job(&mut job, &title, &format, cjk.as_ref(), dark_bg);
+        let title_text = TopicText::measure(p, job, font, bold);
+        let text = vec2(title_text.size.x.max(meta.size.x), title_text.size.y + meta.size.y);
+        let inner = image.as_ref().map_or(text, |im| im.combined(text)) + pad * 2.;
+        let mut size = topic_layout::shape_size(shape, inner);
+        size.x = size.x.max(custom.unwrap_or(if theme.is_object() { 0. } else { 36. }));
+        let pad = pad + vec2(topic_layout::inset_x(shape, size.x, size.y), (size.y - inner.y) * 0.5);
         let can_fold = !children(v, "attached").is_empty() || !children(v, "detached").is_empty();
-        let mut n = Node {
-            id: field(v, "id").to_owned(), raw_title: field(v, "title").to_owned(),
+        let n = Node {
+            id: field(v, "id").to_owned(), raw_title: raw_title.to_owned(),
             folded: v["branch"] == "folded", can_fold, has_position: v.get("position").is_some(),
             markers, detached_owner,
-            parent, kids:vec![], end:i+1, side, depth, accent, fill, rect:Rect::NOTHING, span:0., font, wrap, pad, labels,
-            shape: shape.to_owned(), cjk_font:self.cjk_font.clone(),transform:style.text("fo:text-transform").to_owned(),endpoint:branch_style.text("arrow-end-class").to_owned(),compact: self.compact, classic,
+            parent, kids:vec![], end:i+1, side, depth, accent, fill, rect:Rect::from_center_size(Pos2::ZERO, size), span:0., font, pad, labels, title_text, meta,
+            shape: shape.to_owned(), cjk_font:cjk_font.to_owned(),endpoint:branch_style.text("arrow-end-class").to_owned(),compact: self.compact, classic,
             line_class:branch_style.text("line-class").rsplit('.').next().unwrap_or("").to_owned(), line_pattern:branch_style.text("line-pattern").to_owned(), border_pattern:style.text("border-line-pattern").to_owned(),
-            font_family:match style.text("fo:font-family") {
-                "" | "NeverMind" if !field(sheet, "mindcraftSystemFont").is_empty() => field(sheet, "mindcraftSystemFont"),
-                family => family,
-            }.to_owned(),
-            align:match style.text("fo:text-align"){"left"|"start"=>egui::Align::Min,"right"|"end"=>egui::Align::Max,_=>egui::Align::Center},
-            strike: style.text("fo:text-decoration").split_whitespace().any(|d|d=="line-through"),
-            note: v["notes"].as_object().is_some_and(|o| !o.is_empty()), image: TopicImage::from_topic(v), fg, bold,
-            italic: matches!(style.text("fo:font-style"), "italic"|"oblique"),
-            underline: style.text("fo:text-decoration").split_whitespace().any(|d|d=="underline"),
+            font_family: font_family.to_owned(), align, strike, note, image, fg, bold, italic, underline,
             line, border, summary: role=="summaryTopic", summaries: vec![],
             callout: role=="callout", callouts: vec![], href, equation, has_attachment,
             structure, subtree_w: 0. };
-        let size = n.galley(p, 1.).size();
-        let meta = metadata_size(p, &n, 1.);
-        // Fallback fonts round line metrics differently at 1x and 2x. Keep the same baseline lanes.
-        let line_height=if classic {font*match role {"centralTopic"|"mainTopic"=>7./6.,_=>17./14.}} else {0.};
-        let text = vec2(size.x.max(meta.x), size.y.max(line_height) + meta.y);
-        let mut size = n.image.as_ref().map_or(text, |im|im.combined(text)) + pad*2.;
-        if v["customWidth"].is_number() {size.x=size.x.max(wrap+pad.x*2.);}
-        if n.shape=="ellipse" {size *= std::f32::consts::SQRT_2;}
-        if n.shape=="diamond" {size *= 1.8;}
-        n.rect = Rect::from_center_size(Pos2::ZERO, size);
         self.nodes.push(n);
         raw_nodes.push(v);
         let mut kids = vec![];
@@ -807,19 +843,6 @@ impl Map {
     fn hit(&self, pt: Pos2, ignore: std::ops::Range<usize>) -> Option<usize> {
         self.nodes.iter().enumerate().rev().find(|(i,n)| !ignore.contains(i) && n.rect.expand(2.).contains(pt)).map(|(i,_)|i)
     }
-}
-
-fn metadata_size(p:&Painter, n:&Node, z:f32) -> Vec2 {
-    let count=n.markers.len();
-    let has_eq = n.equation.is_some();
-    let has_link = !n.href.is_empty();
-    let has_att = n.has_attachment;
-    if !n.note && !has_link && !has_att && !has_eq && n.labels.is_empty() && count==0 {return Vec2::ZERO;}
-    let icon = (if n.note {16.} else {0.} + if has_link {16.} else {0.} + if has_att {16.} else {0.} + count as f32*17.)*z;
-    let eq_galley = n.equation.as_ref().map(|eq| p.layout_no_wrap(eq.clone(), FontId::proportional(11.*z), Color::WHITE));
-    let eq_w = eq_galley.as_ref().map_or(0., |g| g.size().x + 12.*z);
-    let label = p.layout(n.labels.clone(),FontId::proportional(11.*z), Color::WHITE,(n.wrap*z-icon-eq_w).max(20.*z));
-    vec2(icon + eq_w + label.size().x, 5.*z + label.size().y.max(eq_galley.map_or(0., |g| g.size().y + 2.*z)).max(if count>0 {15.*z} else {12.*z}))
 }
 
 #[derive(Clone)]
@@ -1616,10 +1639,9 @@ impl Canvas {
                 }));
                 let topic_rect = view.rect(n.rect);
                 let content = topic_rect.shrink2(n.pad*view.z);
-                let mut r = n.image.as_ref().map_or(content, |im|im.split(content,view.z).1);
-                let height=n.galley(&p,view.z).size().y;
-                let top=r.center().y-(height+metadata_size(&p,n,view.z).y)*0.5;
-                r.min.y=top; r.max.y=top+height;
+                let content = n.image.as_ref().map_or(content, |im| im.split(content, view.z).1);
+                let r = n.title_slot(content, view.z);
+                let height = r.height();
                 let width = (r.width()+12.).max(140.).min(area.width());
                 let center=pos2(r.center().x.clamp(area.left()+width*0.5,(area.right()-width*0.5).max(area.left()+width*0.5)), r.center().y.clamp(area.top(),area.bottom()));
                 let edit_size=vec2(width,(height+6.).max(28.));
@@ -1988,24 +2010,17 @@ fn draw_topic(p:&Painter,n:&Node,v:View,selected:bool,drop:bool,near:bool,editin
     }
     if !editing {
         let fg=n.fg;
-        let galley=n.galley(p,z);
-        let meta=metadata_size(p,n,z);
-        let top=content.center().y-(galley.size().y+meta.y)*0.5;
-        let ink=if galley.mesh_bounds.is_positive(){galley.mesh_bounds}else{galley.rect};
-        let x=match n.align {egui::Align::Min=>content.left()-ink.left(),egui::Align::Max=>content.right()-ink.right(),egui::Align::Center=>content.center().x-ink.center().x};
-        let title_y=top+galley.size().y*0.5-ink.center().y;
-        let meta_y=top+galley.size().y+4.*z;
-        // egui 0.31 has no font-weight axis; embolden the same glyphs to retain CJK fallback.
-        if n.bold {p.galley(pos2(x+n.font*z*0.035,title_y),galley.clone(),fg);}
-        p.galley(pos2(x,title_y),galley,fg);
-        if meta.y>0. {
-            let mut x=content.center().x-meta.x*0.5;
-            let mut icons=0.;
+        let slot = n.title_slot(content, z);
+        n.title_text.paint(p, slot, z, fg);
+        let meta = n.meta.size * z;
+        if meta.y > 0. {
+            let meta_y = slot.bottom() + 4. * z;
+            let mut x = content.center().x - meta.x * 0.5;
             for id in n.markers.iter().map(String::as_str) {
                 let rect=Rect::from_min_size(pos2(x,meta_y),Vec2::splat(14.*z));
                 if let Some((sheet,doc))=marker_source {crate::editor::marker_sidebar::paint_document_marker(p,rect,id,sheet,doc);}
                 else {crate::editor::marker_sidebar::paint_marker(p,rect,id);}
-                x+=17.*z;icons+=17.*z;
+                x+=17.*z;
             }
             if n.note {
                 let o=pos2(x+1.*z,meta_y+1.*z);
@@ -2013,31 +2028,28 @@ fn draw_topic(p:&Painter,n:&Node,v:View,selected:bool,drop:bool,near:bool,editin
                 let s=Stroke::new(z.max(0.5),fg);
                 p.add(egui::Shape::line(vec![q(0.,0.),q(6.,0.),q(9.,3.),q(9.,11.),q(0.,11.),q(0.,0.)],s));
                 p.line_segment([q(2.,5.),q(7.,5.)],s); p.line_segment([q(2.,8.),q(6.,8.)],s);
-                x+=16.*z;icons+=16.*z;
+                x+=16.*z;
             }
             if !n.href.is_empty() {
                 let c = pos2(x + 7.*z, meta_y + 7.*z);
                 p.text(c, egui::Align2::CENTER_CENTER, '\u{e105}', FontId::new(12.*z, egui::FontFamily::Name("lucide".into())), fg);
-                x += 16.*z; icons += 16.*z;
+                x += 16.*z;
             }
             if n.has_attachment {
                 let c = pos2(x + 7.*z, meta_y + 7.*z);
                 p.text(c, egui::Align2::CENTER_CENTER, '\u{e131}', FontId::new(12.*z, egui::FontFamily::Name("lucide".into())), fg);
-                x += 16.*z; icons += 16.*z;
+                x += 16.*z;
             }
-            if let Some(eq) = &n.equation {
-                let g = p.layout_no_wrap(eq.clone(), FontId::proportional(11.*z), fg);
-                let pill_r = Rect::from_min_size(pos2(x, meta_y), g.size() + vec2(8.*z, 2.*z));
-                p.rect_filled(pill_r, 3.*z, fg.gamma_multiply(0.12));
-                p.galley(pill_r.min + vec2(4.*z, 1.*z), g, fg);
-                x += pill_r.width() + 4.*z;
-                icons += pill_r.width() + 4.*z;
+            if let Some(eq) = &n.meta.equation {
+                let inset = vec2(4., 1.) * z;
+                let pill = Rect::from_min_size(pos2(x, meta_y), eq.size * z + inset * 2.);
+                p.rect_filled(pill, 3. * z, fg.gamma_multiply(0.12));
+                eq.paint(p, pill.shrink2(inset), z, fg);
+                x += pill.width() + 4. * z;
             }
-            if !n.labels.is_empty() {
-                let label=p.layout(n.labels.clone(),FontId::proportional(11.*z),fg,(n.wrap*z-icons).max(20.*z));
-                let center=pos2(x+label.size().x*0.5,meta_y+(meta.y-5.*z)*0.5);
-                let ink=if label.mesh_bounds.is_positive(){label.mesh_bounds}else{label.rect};
-                p.galley(center-ink.center().to_vec2(),label,fg);
+            if let Some(label) = &n.meta.label {
+                let size = vec2(label.size.x * z, meta.y - 5. * z);
+                label.paint(p, Rect::from_min_size(pos2(x, meta_y), size), z, fg);
             }
         }
     }
@@ -2181,8 +2193,9 @@ fn relationship_curves<'a>(map:&Map,sheet:&'a Value) -> Vec<Relation<'a>> {
 
 pub(crate) struct ExportNode {
     pub rect: Rect,
-    pub title: String,
+    pub title_slot: Rect,
     pub wrapped_lines: Vec<String>,
+    pub line_widths: Vec<f32>,
     pub shape: String,
     pub fill: Color,
     pub border: Stroke,
@@ -2194,7 +2207,6 @@ pub(crate) struct ExportNode {
     pub underline: bool,
     pub strike: bool,
     pub align: egui::Align,
-    pub pad: Vec2,
     pub font_family: String,
     pub cjk_font: String,
     pub classic: bool,
@@ -2292,17 +2304,23 @@ pub(crate) fn export_scene(ctx: &egui::Context, sheet: &Value, layout: usize, pa
     }
 
     let nodes = map.nodes.iter().map(|n| {
-        let galley = n.galley(&p, 1.);
-        let mut wrapped_lines: Vec<String> = galley.rows.iter().map(|r| r.text().to_owned()).collect();
-        if wrapped_lines.is_empty() {
-            wrapped_lines.push(crate::rich_text::strip_inline_markup(n.title()));
-        }
+        let galley = p.layout_job((*n.title_text.job).clone());
+        let wrapped_lines = galley.rows.iter().map(|r| r.text()).collect();
+        let line_widths = galley.rows.iter().map(|r| r.visuals.mesh_bounds.width().max(0.)).collect();
         let image_member = n.image.as_ref().map(|im| im.member.clone());
-        let image_slot = n.image.as_ref().map(|im| im.split(n.rect.shrink2(n.pad), 1.).0);
+        let content = n.rect.shrink2(n.pad);
+        let (image_slot, text) = match &n.image {
+            Some(im) => {
+                let (slot, text) = im.split(content, 1.);
+                (Some(slot), text)
+            }
+            None => (None, content),
+        };
         ExportNode {
             rect: n.rect,
-            title: crate::rich_text::strip_inline_markup(n.title()),
+            title_slot: n.title_slot(text, 1.),
             wrapped_lines,
+            line_widths,
             shape: n.shape.clone(),
             fill: n.fill,
             border: n.border,
@@ -2314,7 +2332,6 @@ pub(crate) fn export_scene(ctx: &egui::Context, sheet: &Value, layout: usize, pa
             underline: n.underline,
             strike: n.strike,
             align: n.align,
-            pad: n.pad,
             font_family: n.font_family.clone(),
             cjk_font: n.cjk_font.clone(),
             classic: n.classic,
@@ -2397,20 +2414,185 @@ mod tests {
             let topic = |name| map.nodes.iter().find(|n| n.title() == name).unwrap();
             let close = |got: Vec2, want: Vec2| assert!((got-want).abs().max_elem() <= 2., "{got:?} expected {want:?}");
             let root = topic("城市漫步");
-            let cjk=ctx.fonts(|f|f.has_glyphs(&FontId::proportional(30.),"城市漫步"));
-            if cjk {close(root.rect.size(), vec2(182.,76.));}
-            assert_eq!(root.fill,rgb(0x3949ab));
-            for (name,x,y) in [("清晨市集",197_f32,-65.),("沿河慢走",197.,65.),("午后书店",-197.,65.),("日落天台",-197.,-65.)] {
-                let n=topic(name);
-                let center_x=if cjk {x} else {x.signum()*(50.+(root.rect.width()+n.rect.width())*0.5)};
-                close(n.rect.center()-root.rect.center(),vec2(center_x,y));
-                if cjk {close(n.rect.size(),vec2(112.,48.));}
-                assert_eq!(n.fill,rgb(0xeeeeee));
+            // Match the actual face (including machines without a CJK font).
+            // The unthemed layout has 14/8 padding and no fixed title width.
+            let expected = |name: &str, font: f32, bold: bool| {
+                let g = ctx.debug_painter().layout_no_wrap(name.to_owned(), FontId::proportional(font), Color::WHITE);
+                let w = g.mesh_bounds.width() + if bold { font * 0.035 } else { 0. };
+                vec2(w + 28., g.size().y.max(g.mesh_bounds.height()).max(1.2 * font) + 16.)
+            };
+            close(root.rect.size(), expected("城市漫步", 30., true));
+            assert_eq!(root.fill, rgb(0x3949ab));
+            for (name, side, row) in [("清晨市集",1.,-1.),("沿河慢走",1.,1.),("午后书店",-1.,1.),("日落天台",-1.,-1.)] {
+                let n = topic(name);
+                let x = side * (50. + (root.rect.width() + n.rect.width()) * 0.5);
+                let y = row * (expected("挑一束花", 14., false).y + (6. + 56.) * 0.5);
+                close(n.rect.center() - root.rect.center(), vec2(x, y));
+                close(n.rect.size(), expected(name, 18., false));
+                assert_eq!(n.fill, rgb(0xeeeeee));
             }
-            let leaf=topic("挑一束花");
-            if cjk {close(leaf.rect.right_bottom()-root.rect.center(),vec2(347.,-85.));}
+            let leaf = topic("挑一束花");
+            let parent = topic("清晨市集");
+            let size = expected("挑一束花", 14., false);
+            close(leaf.rect.size(), size);
+            close(leaf.rect.right_bottom() - parent.rect.right_center(), vec2(26. + size.x, -(size.y + 6.) * 0.5));
             assert_eq!(leaf.shape,"underline");
             assert_eq!(leaf.fill, Color::TRANSPARENT);
+        });
+    }
+
+    #[test]
+    fn disabling_inherited_uniform_width_restores_natural_sizes_and_keeps_manual_widths() {
+        let sheet = json!({
+            "theme":{"centralTopic":{"properties":{"alignment-by-level":"actived"}}},
+            "rootTopic":{"id":"r","title":"Root","children":{"attached":[
+                {"id":"a","title":"Thin"},
+                {"id":"b","title":"A considerably longer topic"},
+                {"id":"c","title":"Thin","customWidth":270}
+            ]}}
+        });
+        let _ = egui::Context::default().run(Default::default(), |ctx| {
+            let p = ctx.debug_painter();
+            let mut sheet = sheet.clone();
+            assert!(uniform_topic_widths(&sheet));
+            let uniform = Map::build(&p, &sheet, 1, 0);
+            assert!((uniform.nodes[1].rect.width() - uniform.nodes[2].rect.width()).abs() < 0.01);
+            sheet["rootTopic"]["style"]["properties"]["alignment-by-level"] = json!("inactived");
+            assert!(!uniform_topic_widths(&sheet));
+            let natural = Map::build(&p, &sheet, 1, 0);
+            let a = &natural.nodes[1];
+            assert_eq!(a.pad, vec2(18., 10.));
+            assert!((a.rect.width() - a.title_text.size.x - 36.).abs() < 0.01);
+            assert!(a.rect.width() < natural.nodes[2].rect.width());
+            assert!((natural.nodes[3].rect.width() - 270.).abs() < 0.01);
+            sheet["compactLayoutModeLevel"] = json!("Second");
+            let compact = Map::build(&p, &sheet, 1, 0);
+            assert_eq!(compact.nodes[1].pad, vec2(12., 6.));
+            assert!((a.rect.width() - compact.nodes[1].rect.width() - 12.).abs() < 0.01);
+        });
+    }
+
+    #[test]
+    fn title_ink_and_metadata_stay_inside_their_slots_at_all_zoom_levels() {
+        let title = "==中文== *italic* and **bold** 文字 123456789 mixed words\nsecond line   ";
+        let mut sheet = json!({"rootTopic":{
+            "id":"r", "title":title, "customWidth":184,
+            "style":{"properties":{"fo:font-size":"19px","fo:font-weight":"bold","fo:font-style":"italic"}},
+            "labels":["a long label with 中文 that must wrap inside the topic"],
+            "extensions":[{"provider":"org.xmind.ui.equation","content":{"formula":"x+2"}}]
+        }});
+        for ppp in [1., 1.5] {
+            let ctx = egui::Context::default();
+            crate::interface::style(&ctx);
+            ctx.set_pixels_per_point(ppp);
+            for align in ["left", "center", "right"] {
+                sheet["rootTopic"]["style"]["properties"]["fo:text-align"] = json!(align);
+                let mut expected = String::new();
+                for z in [MIN_ZOOM, 0.67, 1., 1.25, 1.73, MAX_ZOOM] {
+                    let mut slot = Rect::NOTHING;
+                    let mut content = Rect::NOTHING;
+                    let out = ctx.run(Default::default(), |ctx| {
+                        let p = ctx.debug_painter();
+                        let map = Map::build(&p, &sheet, 0, 0);
+                        let n = &map.nodes[0];
+                        let view = View { origin: pos2(1500., 1500.), z };
+                        content = view.rect(n.rect).shrink2(n.pad * z);
+                        slot = n.title_slot(content, z);
+                        if expected.is_empty() {
+                            expected = n.title_text.job.text.clone();
+                            assert!(expected.lines().count() > 2);
+                            assert!(!expected.ends_with(' '));
+                            assert!(expected.contains("中文"));
+                            assert!(!expected.contains("=="));
+                        }
+                        assert_eq!(n.raw_title, title);
+                        draw_topic(&p, n, view, false, false, false, false, None, None, false, false);
+                    });
+                    let mut titles = 0;
+                    let mut metadata = 0;
+                    for item in out.shapes {
+                        if let egui::Shape::Text(t) = item.shape {
+                            let bounds = t.visual_bounding_rect();
+                            assert!(content.expand(0.01).contains_rect(bounds), "{bounds:?} {content:?} {align} {z}");
+                            if t.galley.text() == expected {
+                                assert!(slot.expand(0.01).contains_rect(bounds));
+                                titles += 1;
+                            } else {
+                                assert!(bounds.top() >= slot.bottom() - 0.01);
+                                metadata += 1;
+                            }
+                        }
+                    }
+                    assert_eq!((titles, metadata), (2, 2));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn auto_width_tracks_visible_ink_even_with_trailing_spaces_and_bold_italic() {
+        let mut sheet = json!({"rootTopic":{"id":"r","title":"Flexible   ",
+            "style":{"properties":{"fo:font-style":"italic","fo:font-weight":"bold","fo:text-align":"left"}}}});
+        let ctx = egui::Context::default();
+        for title in ["Flexible   ", "Flexible"] {
+            sheet["rootTopic"]["title"] = json!(title);
+            let mut body = Rect::NOTHING;
+            let out = ctx.run(Default::default(), |ctx| {
+                let p = ctx.debug_painter();
+                let map = Map::build(&p, &sheet, 0, 0);
+                let view = View { origin: pos2(250., 100.), z: 1. };
+                body = view.rect(map.nodes[0].rect);
+                draw_topic(&p, &map.nodes[0], view, false, false, false, false, None, None, false, false);
+            });
+            let mut ink = Rect::NOTHING;
+            for item in out.shapes {
+                if let egui::Shape::Text(t) = item.shape {
+                    ink = ink.union(t.visual_bounding_rect());
+                }
+            }
+            assert!((ink.left() - body.left() - 14.).abs() < 0.01);
+            assert!((body.right() - ink.right() - 14.).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn side_image_and_vector_exports_use_the_wrapped_title_slot() {
+        let sheet = json!({"rootTopic":{"id":"r","title":"one two three four five six seven eight",
+            "customWidth":225,"style":{"properties":{"fo:font-size":"18px","fo:text-align":"right"}},
+            "image":{"src":"xap:resources/test.png","align":"left","width":70,"height":40}}});
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            let scene = export_scene(ctx, &sheet, 0, 0);
+            let n = &scene.nodes[0];
+            assert!((n.rect.width() - 225.).abs() < 0.01);
+            assert!((n.title_slot.width() - 119.).abs() < 0.01);
+            assert!((n.image_slot.unwrap().right() + 8. - n.title_slot.left()).abs() < 0.01);
+            assert!(n.wrapped_lines.len() > 1);
+            assert_eq!(n.wrapped_lines.join(" "), "one two three four five six seven eight");
+            let svg = crate::export::to_svg(ctx, &sheet, 0, 0);
+            assert_eq!(svg.matches("text-anchor=\"end\"").count(), n.wrapped_lines.len());
+        });
+    }
+
+    #[test]
+    fn right_aligned_text_respects_curved_and_slanted_edges_when_widened() {
+        let mut sheet = json!({"rootTopic":{"id":"r","title":"side","customWidth":315,
+            "style":{"properties":{"fo:text-align":"right"}}}});
+        let _ = egui::Context::default().run(Default::default(), |ctx| {
+            for shape in ["ellipse", "diamond", "parallelogram", "hexagon", "cloud"] {
+                sheet["rootTopic"]["style"]["properties"]["shape-class"] = json!(shape);
+                let map = Map::build(&ctx.debug_painter(), &sheet, 0, 0);
+                let n = &map.nodes[0];
+                let slot = n.rect.shrink2(n.pad);
+                let x = slot.width() / n.rect.width();
+                let y = slot.height() / n.rect.height();
+                match shape {
+                    "diamond" => assert!(x + y < 1.),
+                    "ellipse" | "cloud" => assert!(x * x + y * y < 1.),
+                    "parallelogram" => assert!(n.pad.x >= (0.12 * n.rect.width()).min(18.)),
+                    _ => assert!(n.pad.x >= (0.26 * n.rect.height()).min(0.22 * n.rect.width())),
+                }
+            }
         });
     }
 
@@ -2818,7 +3000,7 @@ mod tests {
                 let map=Map::build(ui.painter(),&theme,0,0);let n=&map.nodes[0];
                 assert_eq!(n.labels,"50% · label");
                 let (img,text)=n.image.as_ref().unwrap().split(n.rect.shrink2(n.pad),1.);
-                assert!(img.left()>text.right() && n.rect.contains_rect(img));assert!(text.width()+0.1>=n.galley(ui.painter(),1.).size().x);
+                assert!(img.left()>text.right() && n.rect.contains_rect(img));assert!(text.width()+0.1>=n.title_text.size.x);
             });
         });
         assert_eq!(task_label(&json!({"extensions":[{"provider":"org.xmind.ui.task","content":{"status":"todo"}}]})), Some("待办"));
