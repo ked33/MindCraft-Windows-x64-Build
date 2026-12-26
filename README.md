@@ -75,7 +75,7 @@ MindCraft is built for speed, clarity, and complete local ownership of your maps
 | Platform | Artifact | Notes |
 | :--- | :--- | :--- |
 | **macOS (Apple Silicon / `arm64`)** | [`MindCraft-0.3.0-macos-arm64.dmg`](https://github.com/gnawlrak/MindCraft/releases/latest) | Universal `.xmind` UTI association, adaptive Light/Dark icon, ~7.1 MB compressed DMG |
-| **Windows (x64)** | [Direct `.exe` artifact](https://github.com/ked33/MindCraft-Windows-x64-Build/actions/workflows/build-windows-x64.yml) | The artifact contains the `.exe`, SHA-256 file, and license notices directly, and is retained for 30 days. The executable starts without opening a console window. |
+| **Windows (x64)** | [Direct `.exe` artifact](https://github.com/ked33/MindCraft-Windows-x64-Build/actions/workflows/build-windows-x64.yml) | The artifact contains `MindCraft.exe`, SHA-256 file, and license notices directly, and is retained for 30 days. The executable starts without opening a console window. |
 | **Linux (x64)** | `MindCraft-0.3.0-linux-x64.tar.gz` | Built by the upstream tag-triggered GitHub Actions release workflow. |
 | **Intel macOS** | Build from source | Compiles natively with `cargo build --release --locked` |
 
@@ -119,7 +119,7 @@ MindCraft is built for speed, clarity, and complete local ownership of your maps
 git clone https://github.com/ked33/MindCraft-Windows-x64-Build.git
 cd MindCraft-Windows-x64-Build/app
 
-# Run all 158 unit tests offline
+# Run all unit tests offline
 cargo test --locked
 
 # Run optimized Release build

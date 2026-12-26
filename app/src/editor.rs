@@ -17,9 +17,30 @@ pub fn text<'a>(v: &'a Value, key: &str) -> &'a str {
 pub fn root_id(v: &Value) -> String {
     text(&v["rootTopic"], "id").into()
 }
+const DISCARD: &str = "放弃修改";
+
+fn discard_confirmed(result: rfd::MessageDialogResult) -> bool {
+    // Win32 MessageBox returns IDOK even for OkCancelCustom.
+    match result {
+        rfd::MessageDialogResult::Ok => true,
+        rfd::MessageDialogResult::Custom(label) => label == DISCARD,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_discard_accepts_native_or_custom_buttons() {
+        use rfd::MessageDialogResult::{Cancel, Custom, Ok};
+        assert!(discard_confirmed(Ok));
+        assert!(discard_confirmed(Custom(DISCARD.into())));
+        assert!(!discard_confirmed(Cancel));
+        assert!(!discard_confirmed(Custom("返回编辑".into())));
+    }
+
     fn key(k: Key, m: egui::Modifiers) -> egui::Event {
         egui::Event::Key {
             key: k,
@@ -833,12 +854,14 @@ pub struct Editor {
     pub(crate) scope: Option<String>,
     selection_anchor: Option<String>,
     last_autosave: std::time::Instant,
+    pub(crate) recovery_owner: Option<String>,
     editing_rel: Option<String>,
     pub gantt: bool,
     pub pitch: crate::pitch::PitchState,
     pub filter_highlight: bool,
     pub zen_started: Option<std::time::Instant>,
     pub dark_mode: bool,
+    pub custom_title_bar: bool,
     pub auto_save: bool,
     pub auto_save_secs: u64,
     pub export_scale: f32,
@@ -896,12 +919,14 @@ impl Editor {
             scope: None,
             selection_anchor: None,
             last_autosave: std::time::Instant::now(),
+            recovery_owner: None,
             editing_rel: None,
             gantt: false,
             pitch: crate::pitch::PitchState::default(),
             filter_highlight: false,
             zen_started: None,
             dark_mode: false,
+            custom_title_bar: cfg!(windows),
             auto_save: true,
             auto_save_secs: 30,
             export_scale: 2.0,
@@ -1383,6 +1408,12 @@ impl Editor {
         match a {
             Action::CopyDrop(id, placement) => self.copy_drop(&id, *placement),
             Action::CanvasBackground => {self.inspector_tab=0;},
+            Action::ShowTopicFormat => {
+                if !self.focus {
+                    self.panel = Panel::Format;
+                    self.inspector_tab = 1;
+                }
+            }
             Action::ApplyAsset(id,asset)=>self.drop_asset(id,asset),
             Action::Select(id) => self.pick(id),
             Action::ToggleSelect(id) => self.toggle_selection(id),
@@ -1998,7 +2029,7 @@ impl Editor {
         self.selection_anchor = None;
         self.edit = None;
         self.rel = None;
-        self.canvas = Default::default();
+        self.canvas.reset_for_sheet();
         self.sync_settings();
     }
     pub fn add_sheet(&mut self) {
@@ -2180,11 +2211,28 @@ impl Editor {
         self.panel = Panel::None;
     }
     pub fn confirm(&self) -> bool {
-        !self.dirty
-            || matches!(rfd::MessageDialog::new().set_title("放弃未保存的修改？").set_description("当前导图尚未保存。").set_buttons(rfd::MessageButtons::OkCancelCustom("放弃修改".into(),"返回编辑".into())).show(),rfd::MessageDialogResult::Custom(s) if s=="放弃修改")
+        if !self.confirm_discard() {
+            return false;
+        }
+        self.clear_autosave();
+        true
+    }
+
+    pub(crate) fn confirm_discard(&self) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        let name = self.path.as_deref().and_then(|p| p.file_name()).and_then(|s| s.to_str())
+            .unwrap_or("未命名导图");
+        discard_confirmed(rfd::MessageDialog::new()
+            .set_title("放弃未保存的修改？")
+            .set_description(format!("「{name}」尚未保存。确定要放弃修改吗？"))
+            .set_buttons(rfd::MessageButtons::OkCancelCustom(DISCARD.into(), "返回编辑".into()))
+            .show())
     }
     pub fn reset(&mut self, doc: Document, path: Option<PathBuf>) {
         self.doc = doc;
+        self.recovery_owner = None;
         self.path = path;
         self.imported = self.path.is_some();
         self.dirty = false;
@@ -2195,7 +2243,19 @@ impl Editor {
         self.md_sync = None;
         self.md_conflict = None;
         self.message.clear();
-        self.activate_sheet(0);
+        let source = self.path.clone().filter(|_| self.shot.is_none());
+        self.restore_views(source.as_deref());
+    }
+
+    pub(crate) fn restore_views(&mut self, source: Option<&std::path::Path>) {
+        self.canvas.views.finish();
+        self.canvas.views = crate::canvas_views::Views::open(source);
+        if let Some(tab) = self.canvas.views.format_tab() {
+            self.panel = Panel::Format;
+            self.inspector_tab = tab;
+        }
+        let index = self.canvas.views.last_sheet(&self.doc.sheets);
+        self.activate_sheet(index);
     }
     pub fn load(&mut self, p: PathBuf) {
         let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -2382,17 +2442,23 @@ impl Editor {
         }
         self.last_autosave = std::time::Instant::now();
         if let Some(dir) = crate::recovery::default_dir() {
-            let _ = crate::recovery::write_snapshot(&dir, &self.doc, self.path.as_deref());
+            if let Ok(owner) = crate::recovery::write_snapshot(&dir, &self.doc, self.path.as_deref()) {
+                self.recovery_owner = Some(owner);
+                if self.path.is_none() {
+                    self.canvas.views.save_as(&dir.join(crate::recovery::ARCHIVE));
+                }
+            }
         }
     }
     pub fn clear_autosave(&self) {
-        if let Some(dir) = crate::recovery::default_dir() {
-            crate::recovery::clear_snapshot(&dir);
+        if let Some(owner) = &self.recovery_owner {
+            if let Some(dir) = crate::recovery::default_dir() {
+                crate::recovery::clear_owned_snapshot(&dir, owner);
+            }
         }
     }
     pub fn new_doc(&mut self) {
         if self.confirm() {
-            self.clear_autosave();
             self.reset(Document::blank(), None);
             self.canvas.layout = self.default_layout;
             self.canvas.palette = self.default_palette;
@@ -2449,6 +2515,9 @@ impl Editor {
             };
             match self.doc.save_with_thumbnail(&p, thumb.as_deref()) {
                 Ok(()) => {
+                    if self.shot.is_none() {
+                        self.canvas.views.save_as(&p);
+                    }
                     self.path = Some(p.clone());
                     self.just_saved = Some(p);
                     self.imported = false;

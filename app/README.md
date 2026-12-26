@@ -72,7 +72,7 @@
 
 ## 下载与安装
 
-Windows x64 版本可在 [GitHub Actions 构建记录](https://github.com/ked33/MindCraft-Windows-x64-Build/actions/workflows/build-windows-x64.yml) 下载直接生成的 `.exe`、SHA-256 校验文件与许可证文件。工作流不额外打包应用压缩包，Artifact 保留 30 天。exe 启动时不会打开命令提示符窗口。macOS 版本可前往 [上游 GitHub Releases](https://github.com/gnawlrak/MindCraft/releases/latest) 下载 `MindCraft-0.3.0-macos-arm64.dmg`，打开后将 `MindCraft.app` 拖入「应用程序」文件夹。
+Windows x64 版本可在 [GitHub Actions 构建记录](https://github.com/ked33/MindCraft-Windows-x64-Build/actions/workflows/build-windows-x64.yml) 下载直接生成的 `MindCraft.exe`、SHA-256 校验文件与许可证文件。工作流不额外打包应用压缩包，Artifact 保留 30 天。exe 启动时不会打开命令提示符窗口。macOS 版本可前往 [上游 GitHub Releases](https://github.com/gnawlrak/MindCraft/releases/latest) 下载 `MindCraft-0.3.0-macos-arm64.dmg`，打开后将 `MindCraft.app` 拖入「应用程序」文件夹。
 
 > [!TIP]
 > **未签名 / 自签名提示**：由于当前版本未使用 Apple Developer ID 证书公证，首次打开若遇到 macOS「无法验证开发者」提示，在终端执行一次以下命令即可正常打开：
@@ -109,7 +109,7 @@ Windows x64 版本可在 [GitHub Actions 构建记录](https://github.com/ked33/
 git clone https://github.com/ked33/MindCraft-Windows-x64-Build.git
 cd MindCraft-Windows-x64-Build/app
 
-# 运行全部 158 项单元测试
+# 运行全部单元测试
 cargo test --locked
 
 # 运行 Release 版本

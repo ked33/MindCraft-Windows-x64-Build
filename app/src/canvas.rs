@@ -15,6 +15,7 @@ const MAX_ZOOM: f32 = 5.0;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     CanvasBackground,
+    ShowTopicFormat,
     ApplyAsset(String,crate::editor::marker_sidebar::SidebarAsset),
     Select(String), Edit(String), Commit(String, String), Cancel, Save(bool),
     ToggleSelect(String), RangeSelect(String), MarqueeSelect(Vec<String>, bool),
@@ -33,6 +34,7 @@ pub enum Action {
 }
 
 pub struct Canvas {
+    pub(crate) views: crate::canvas_views::Views,
     pub(crate) inspector_sample: Option<(String, TopicSample)>,
     pub(crate) inspector_widths: HashMap<String, f32>,
     pub zoom: f32,
@@ -67,7 +69,7 @@ pub struct Canvas {
 
 impl Default for Canvas {
     fn default() -> Self {
-        Self { inspector_sample:None, inspector_widths:HashMap::new(), zoom: 1., pan: Vec2::ZERO, layout: 0, palette: 0, center_on:None, keyboard_reveal: None, sheet: None,
+        Self { views: Default::default(), inspector_sample:None, inspector_widths:HashMap::new(), zoom: 1., pan: Vec2::ZERO, layout: 0, palette: 0, center_on:None, keyboard_reveal: None, sheet: None,
             pending_fit: true, drag: None, summary_grab:None, marquee: None, selected_rel: None, rel_grab: None, panning: false, drag_cancelled:false, menu: (None, Pos2::ZERO), editing: None,
             title_composing: false, save_after_edit: None, typed_replacement: false, measure_ctx: None, images: Default::default(), highlight_ids: None,
             wheel_zoom: false, show_quick_add: true, layout_cache: None, #[cfg(test)] layout_builds: 0 }
@@ -994,6 +996,21 @@ impl Canvas {
             self.save_after_edit = None;
         }
     }
+    pub(crate) fn reset_for_sheet(&mut self) {
+        *self = Self {
+            views: std::mem::take(&mut self.views),
+            wheel_zoom: self.wheel_zoom,
+            show_quick_add: self.show_quick_add,
+            ..Default::default()
+        };
+    }
+
+    pub(crate) fn remember_view(&mut self, format_tab: Option<usize>) {
+        if let Some(key) = self.sheet.as_deref().filter(|_| !self.pending_fit) {
+            self.views.remember(key, self.pan, self.zoom, format_tab);
+        }
+    }
+
     pub fn fit(&mut self) {self.pending_fit = true;}
     pub fn cancel_drag(&mut self) {if self.summary_grab.take().is_some() || self.drag.take().is_some() || self.marquee.take().is_some() {self.panning=false;self.drag_cancelled=true;}}
 
@@ -1086,7 +1103,19 @@ impl Canvas {
         let key = sheet["id"].as_str().unwrap_or(map.nodes[0].id());
         let opening = self.images.begin(ui.ctx(), doc) || self.sheet.as_deref() != Some(key);
         if opening {
-            self.sheet = Some(key.to_owned()); self.fit(); self.drag = None; self.summary_grab=None; self.marquee = None; self.editing = None; self.panning = false;
+            self.sheet = Some(key.to_owned());
+            self.drag = None;
+            self.summary_grab = None;
+            self.marquee = None;
+            self.editing = None;
+            self.panning = false;
+            if let Some((pan, zoom)) = self.views.get(key) {
+                self.pan = pan;
+                self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+                self.pending_fit = false;
+            } else {
+                self.fit();
+            }
         }
         let explicit_fit = self.pending_fit;
         if explicit_fit && area.width()>1. && area.height()>1. {
@@ -1325,6 +1354,7 @@ impl Canvas {
             else if let Some(i) = click_hit {
                 self.selected_rel = None;
                 let id = map.nodes[i].id();
+                actions.push(Action::ShowTopicFormat);
                 let modifiers = ui.input(|s| s.modifiers);
                 actions.push(if modifiers.shift {
                     Action::RangeSelect(id.into())
@@ -2299,9 +2329,10 @@ pub(crate) fn export_scene(ctx: &egui::Context, sheet: &Value, layout: usize, pa
 pub(crate) fn export_shapes_ex(ctx: &egui::Context, sheet: &Value, _doc: &Document, layout: usize, palette: usize, max_dim: f32, desired_scale: f32, transparent_bg: bool) -> (Vec<egui::epaint::ClippedShape>, u32, u32, Color) {
     let scene = export_scene(ctx, sheet, layout, palette);
     let b = scene.bounds;
-    let scale = desired_scale.min(max_dim / b.width().max(1.)).min(max_dim / b.height().max(1.)).max(0.25);
-    let w = (b.width() * scale).ceil().max(1.) as u32;
-    let h = (b.height() * scale).ceil().max(1.) as u32;
+    // The pixel budget also applies to very wide maps and rounding at the limit.
+    let scale = desired_scale.max(0.25).min(max_dim / b.width().max(b.height()).max(1.));
+    let pixels = |size: f32| (size * scale).ceil().max(1.).min(max_dim) as u32;
+    let (w, h) = (pixels(b.width()), pixels(b.height()));
     let out_rect = Rect::from_min_size(Pos2::ZERO, vec2(w as f32, h as f32));
     let view = View { origin: pos2(-b.left() * scale, -b.top() * scale), z: scale };
     let frame = if transparent_bg { egui::Frame::NONE } else { egui::Frame::NONE.fill(scene.paper) };
@@ -2702,7 +2733,7 @@ mod tests {
         let (pt,_)=frame(vec![]); frame(vec![Event::PointerMoved(pt)]);
         let button=|pressed| Event::PointerButton{pos:pt,button:PointerButton::Primary,pressed,modifiers:Modifiers::COMMAND};
         frame(vec![button(true)]);
-        assert_eq!(frame(vec![button(false)]).1,[Action::ToggleSelect("second".into())]);
+        assert_eq!(frame(vec![button(false)]).1,[Action::ShowTopicFormat, Action::ToggleSelect("second".into())]);
     }
     #[test]
     fn pointer_drag_distinguishes_sibling_child_and_empty_space() {

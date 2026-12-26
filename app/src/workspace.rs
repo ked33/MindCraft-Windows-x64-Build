@@ -1,4 +1,4 @@
-use crate::{document::Document, editor::Editor, library::{Choice, Library, LibraryPalette}};
+use crate::{recovery::Snapshot, editor::Editor, library::{Choice, Library, LibraryPalette}};
 use eframe::{egui, App};
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ pub struct Workspace {
     home: bool,
     resume: bool,
     last: Option<PathBuf>,
-    recovery: Option<(Document, Option<PathBuf>, String)>,
+    recovery: Option<Snapshot>,
     last_window_size: egui::Vec2,
     layout_passes: u8,
     last_system_dark: Option<bool>,
@@ -17,7 +17,7 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn new(path: Option<PathBuf>, shot: Option<PathBuf>) -> Self {
+    pub fn new(path: Option<PathBuf>, shot: Option<PathBuf>, library: Library) -> Self {
         let home = path.is_none();
         let recovery = if path.is_none() && shot.is_none() {
             crate::recovery::default_dir().and_then(|d| crate::recovery::read_snapshot(&d))
@@ -25,7 +25,7 @@ impl Workspace {
             None
         };
         let mut ed = Editor::new(path, shot);
-        let library = Library::default();
+        ed.custom_title_bar = library.settings.custom_title_bar();
         ed.auto_save = library.settings.auto_save;
         ed.auto_save_secs = library.settings.auto_save_secs;
         ed.export_scale = library.settings.export_scale;
@@ -67,6 +67,7 @@ impl Workspace {
         let s = &self.library.settings;
         for tab in &mut self.tabs {
             tab.dark_mode = dark;
+            tab.custom_title_bar = s.custom_title_bar();
             tab.auto_save = s.auto_save;
             tab.auto_save_secs = s.auto_save_secs;
             tab.export_scale = s.export_scale;
@@ -86,6 +87,7 @@ impl Workspace {
 
     fn new_tab(&mut self, path: Option<PathBuf>) {
         let mut ed = Editor::new(path, None);
+        ed.custom_title_bar = self.library.settings.custom_title_bar();
         ed.canvas.layout = self.library.settings.default_layout;
         ed.canvas.palette = self.library.settings.default_palette;
         self.tabs.push(ed);
@@ -105,7 +107,9 @@ impl Workspace {
                 }
             }
         } else if self.editor().confirm() {
-            self.editor_mut().dirty = false;
+            // A closed map must not be reused by the same-path tab lookup.
+            self.tabs[0] = Editor::new(None, None);
+            self.last = None;
             self.home = true;
             self.resume = false;
         }
@@ -326,7 +330,7 @@ impl App for Workspace {
 
         if self.home {
             crate::interface::set_window_title(ctx, crate::APP_NAME.into());
-            if let Some((doc, source, title)) = self.recovery.clone() {
+            if let Some(Snapshot { doc, source, title, owner }) = self.recovery.clone() {
                 egui::Window::new("恢复未保存的导图")
                     .collapsible(false)
                     .resizable(false)
@@ -336,6 +340,12 @@ impl App for Workspace {
                         ui.horizontal(|ui| {
                             if ui.button("恢复快照").clicked() {
                                 self.editor_mut().reset(doc, source);
+                                self.editor_mut().recovery_owner = Some(owner.clone());
+                                if self.editor().path.is_none() {
+                                    if let Some(dir) = crate::recovery::default_dir() {
+                                        self.editor_mut().restore_views(Some(&dir.join(crate::recovery::ARCHIVE)));
+                                    }
+                                }
                                 self.editor_mut().dirty = true;
                                 self.home = false;
                                 self.resume = true;
@@ -343,7 +353,7 @@ impl App for Workspace {
                             }
                             if ui.button("忽略并清理").clicked() {
                                 if let Some(dir) = crate::recovery::default_dir() {
-                                    crate::recovery::clear_snapshot(&dir);
+                                    crate::recovery::clear_owned_snapshot(&dir, &owner);
                                 }
                                 self.recovery = None;
                             }
@@ -466,9 +476,30 @@ impl App for Workspace {
                 self.last = cur_path;
             }
         }
+        let custom = self.library.settings.custom_title_bar();
         let warning = self.library.warning();
         if self.settings_modal.show(ctx, &mut self.library.settings, system_dark, warning) {
             self.library.persist();
+            if custom != self.library.settings.custom_title_bar() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.library.settings.custom_title_bar()));
+                ctx.request_repaint();
+            }
+        }
+        if custom && !self.editor().pitch.active {
+            crate::window_chrome::resize_edges(ctx);
+        }
+
+        // The native close button, Alt+F4 and the toolbar close the whole workspace.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.editor().close_ok {
+            if let Some(index) = self.tabs.iter().position(|tab| !tab.confirm_discard()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.active = index;
+                self.home = false;
+            } else {
+                for tab in &self.tabs {
+                    tab.clear_autosave();
+                }
+            }
         }
     }
 }
@@ -479,7 +510,7 @@ mod tests {
 
     #[test]
     fn command_shortcuts_switch_and_close_tabs() {
-        let mut ws = Workspace::new(None, None);
+        let mut ws = Workspace::new(None, None, Library::default());
         ws.new_tab(None);
         ws.new_tab(None);
         assert_eq!(ws.tabs.len(), 3);
@@ -523,7 +554,9 @@ mod tests {
         assert_eq!(ws.tabs.len(), 2);
         frame_with(&mut ws, egui::Key::W);
         assert_eq!(ws.tabs.len(), 1);
+        ws.editor_mut().path = Some(PathBuf::from("closed.xmind"));
         frame_with(&mut ws, egui::Key::W);
+        assert!(ws.editor().path.is_none());
         assert!(ws.home);
         assert!(!ws.resume);
 

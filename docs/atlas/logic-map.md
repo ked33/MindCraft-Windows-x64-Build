@@ -11,6 +11,11 @@
    - `CentralPanel` (`gantt::show`, `outliner::show`, or `show_zone_map`).
 4. `SettingsModal::show` renders in `Order::Foreground` above either Home or Editor.
 
+## Windows controls and local canvas views
+- Windows starts with native decorations hidden by default. The General settings switch persists `hideWindowsTitleBar` and applies it immediately. `window_chrome.rs` places window controls inside the existing toolbars. `Workspace` checks every unsaved tab before closing and clears only matching recovery snapshots after confirmation.
+- A primary click on a canvas topic emits `ShowTopicFormat`. Background clicks keep the inspector open on the canvas tab. Dragging or selecting from the outliner does not open the inspector.
+- `canvas_views.rs` stores the active sheet, inspector tab and per-sheet pan/zoom under the local `canvas-views/` directory. The writer coalesces updates at 125 ms intervals, syncs a temporary file and replaces the previous file. A forced exit can lose the last pending update. Untitled documents gain a persistent view when first saved or snapshotted. Screenshot runs and branch-only views bypass recording.
+
 ## Brand Color System
 - Unified Coral Red brand accent across `ChromePalette`, `LibraryPalette`, `SettingsModal`, `canvas::FOCUS`, `zones`, `gantt`, `topic_inspector`, and `map_inspector`:
   - Light: `#D9464E` (`rgb(217, 70, 78)`), soft tint `#FCECED` (`rgb(252, 236, 237)`).

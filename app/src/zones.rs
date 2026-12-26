@@ -346,9 +346,24 @@ impl Editor {
             false
         };
         if !blocked {
+            if !self.focus && self.panel == super::Panel::None
+                && actions.contains(&crate::canvas::Action::ShowTopicFormat)
+            {
+                // Opening the inspector moves the canvas center. Keep the topic
+                // under the pointer for double-click editing where space allows.
+                let width = crate::interface::INSPECTOR_WIDTH;
+                if let Some(pt) = ui.input(|i| i.pointer.interact_pos()) {
+                    let shift = (area.right() - width - 32. - pt.x).min(0.);
+                    self.canvas.pan.x += width * 0.5 + shift;
+                }
+            }
             for a in actions {
                 self.apply(a);
             }
+        }
+        if scoped.is_none() && self.scope.is_none() && self.shot.is_none() {
+            let tab = (self.panel == super::Panel::Format).then_some(self.inspector_tab);
+            self.canvas.remember_view(tab);
         }
     }
     fn zone_controls(&mut self, ui: &mut Ui, area: Rect, frame: &FrameData) -> bool {
@@ -504,6 +519,72 @@ impl Editor {
 mod tests {
     use super::super::Document;
     use super::*;
+
+    fn map_frame(ctx: &egui::Context, editor: &mut Editor, events: Vec<egui::Event>) -> Rect {
+        let mut area = Rect::NOTHING;
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(rect(0., 0., 1000., 700.)),
+            // Two releases are 600 ms apart so the second is a separate click.
+            time: Some(ctx.input(|i| i.time) + 0.3),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                area = ui.available_rect_before_wrap();
+                editor.show_zone_map(ui);
+            });
+        });
+        area
+    }
+
+    #[test]
+    fn topic_click_opens_format_and_background_keeps_it_open() {
+        use super::super::Panel;
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(None, None);
+        editor.reset(Document::blank(), None);
+        let area = map_frame(&ctx, &mut editor, vec![]);
+        let centers = editor.canvas.topic_centers(&ctx, editor.sheet());
+        let (x, y) = centers[&editor.selected];
+        let pt = area.center() + editor.canvas.pan + vec2(x, y) * editor.canvas.zoom;
+        let click = |editor: &mut Editor, pos| {
+            for pressed in [true, false] {
+                map_frame(&ctx, editor, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        editor.pick(editor.selected.clone());
+        assert!(editor.panel == Panel::None);
+        click(&mut editor, pt);
+        assert!(editor.panel == Panel::Format);
+        assert_eq!(editor.inspector_tab, 1);
+        click(&mut editor, area.left_top() + vec2(25., 25.));
+        assert!(editor.panel == Panel::Format);
+        assert_eq!(editor.inspector_tab, 0);
+        assert!(!editor.dirty);
+    }
+
+    #[test]
+    fn sheet_view_restores_before_opening_fit_and_allows_explicit_fit() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(None, None);
+        editor.doc.sheets.push(crate::document::sheet("二"));
+        map_frame(&ctx, &mut editor, vec![]);
+        editor.canvas.pan = vec2(71., -23.);
+        editor.canvas.zoom = 1.75;
+        map_frame(&ctx, &mut editor, vec![]);
+        editor.activate_sheet(1);
+        map_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.canvas.zoom <= 1.);
+        editor.activate_sheet(0);
+        map_frame(&ctx, &mut editor, vec![]);
+        assert_eq!((editor.canvas.pan, editor.canvas.zoom), (vec2(71., -23.), 1.75));
+        editor.canvas.fit();
+        map_frame(&ctx, &mut editor, vec![]);
+        assert_ne!(editor.canvas.pan, vec2(71., -23.));
+        assert!(!editor.dirty);
+    }
 
     #[test]
     fn wrapping_preserves_pick_order_and_only_includes_internal_links() {

@@ -1,5 +1,6 @@
 #![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 mod canvas;
+mod canvas_views;
 mod document;
 mod editor;
 mod export;
@@ -21,6 +22,7 @@ mod rich_text;
 mod settings;
 mod structures;
 mod templates;
+mod window_chrome;
 mod workspace;
 use eframe::egui;
 use std::path::PathBuf;
@@ -47,9 +49,14 @@ fn main() -> eframe::Result<()> {
         }
         else { document = Some(PathBuf::from(arg)); }
     }
+    let library = library::Library::default();
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size(size.unwrap_or(if document.is_some(){[1180.,760.]}else{[1024.,768.]}))
         .with_min_inner_size([760.,460.]);
+    #[cfg(windows)]
+    {
+        viewport = viewport.with_decorations(!library.settings.custom_title_bar());
+    }
     #[cfg(target_os = "macos")]
     {
         viewport = viewport.with_icon(egui::IconData::default());
@@ -80,7 +87,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(APP_NAME,options,Box::new(move |cc| {
         macos_window::register_repaint_ctx(&cc.egui_ctx);
         interface::style(&cc.egui_ctx);
-        let mut app=workspace::Workspace::new(document,shot);
+        let mut app=workspace::Workspace::new(document, shot, library);
         if let Some(panel)=panel {app.open_panel(&panel);}
         Ok(Box::new(app))
     }))

@@ -152,6 +152,7 @@ pub struct AppSettings {
     pub auto_save: bool,
     pub auto_save_secs: u64,
     pub open_in_new_tab: bool,
+    pub hide_windows_title_bar: bool,
     pub wheel_behavior: WheelBehavior,
     pub show_quick_add: bool,
     pub edit_new_topic: bool,
@@ -174,6 +175,7 @@ impl Default for AppSettings {
             auto_save: true,
             auto_save_secs: 30,
             open_in_new_tab: true,
+            hide_windows_title_bar: true,
             wheel_behavior: WheelBehavior::Pan,
             show_quick_add: true,
             edit_new_topic: false,
@@ -191,6 +193,10 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn custom_title_bar(&self) -> bool {
+        cfg!(windows) && self.hide_windows_title_bar
+    }
+
     pub fn from_json(saved: &Value) -> Self {
         let mut s = Self::default();
         if let Some(v) = saved["showPreviews"].as_bool() {
@@ -213,6 +219,9 @@ impl AppSettings {
         }
         if let Some(v) = cfg["openInNewTab"].as_bool() {
             s.open_in_new_tab = v;
+        }
+        if let Some(v) = cfg["hideWindowsTitleBar"].as_bool() {
+            s.hide_windows_title_bar = v;
         }
         if let Some(v) = cfg["wheelBehavior"].as_str() {
             s.wheel_behavior = WheelBehavior::from_str(v);
@@ -269,6 +278,7 @@ impl AppSettings {
             "autoSave": self.auto_save,
             "autoSaveSecs": self.auto_save_secs,
             "openInNewTab": self.open_in_new_tab,
+            "hideWindowsTitleBar": self.hide_windows_title_bar,
             "wheelBehavior": self.wheel_behavior.as_str(),
             "showQuickAdd": self.show_quick_add,
             "editNewTopic": self.edit_new_topic,
@@ -518,6 +528,18 @@ impl SettingsModal {
                                             ) {
                                                 settings.theme = v;
                                                 changed = true;
+                                            }
+                                            #[cfg(windows)]
+                                            {
+                                                group_sep(ui, dark);
+                                                changed |= row_toggle(
+                                                    ui,
+                                                    "隐藏 Windows 标题栏",
+                                                    Some("将窗口按钮放在工具栏中，拖动空白处移动窗口"),
+                                                    &mut settings.hide_windows_title_bar,
+                                                    true,
+                                                    dark,
+                                                );
                                             }
                                             group_sep(ui, dark);
                                             if row_toggle(
@@ -1047,6 +1069,7 @@ mod tests {
         assert_eq!(migrated.theme, ThemeMode::System);
         assert_eq!(migrated.wheel_behavior, WheelBehavior::Pan);
         assert!(migrated.show_quick_add);
+        assert!(migrated.hide_windows_title_bar);
         assert!(!migrated.edit_new_topic);
         assert!(migrated.save_thumbnail);
         assert!(migrated.export_expand_folded);
@@ -1057,6 +1080,7 @@ mod tests {
             auto_save: false,
             auto_save_secs: 60,
             open_in_new_tab: false,
+            hide_windows_title_bar: false,
             wheel_behavior: WheelBehavior::Zoom,
             show_quick_add: false,
             edit_new_topic: true,

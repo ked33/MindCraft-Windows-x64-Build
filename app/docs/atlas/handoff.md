@@ -23,3 +23,8 @@
 - **M3（多级目录与双向 Markdown 同步）**：Home 侧边栏支持本地多级目录树挂载与面包屑导航；外部 `.md` 文件双向实时同步（`md_sync.rs`，保留 YAML frontmatter、1 秒外部变更轮询与冲突弹窗）。
 - **M4（内联富文本与跨平台对齐）**：主题内联富文本语法（`==高亮==`、`**加粗**`、`*斜体*`、`~~删除线~~`、`` `代码` ``、`{#hex|颜色}`）与备注面板 Markdown 实时预览（`rich_text.rs`）；修复 Windows / Linux 布局与快捷键差异，补齐 `.github/workflows/{ci,release}.yml` 跨平台构建与发布流水线。
 - **发布与本地安装**：PR #7 合入 `main`（`9a712fb`），发布 `v0.3.0`（build 5）及 `MindCraft-0.3.0-macos-arm64.dmg`；本地 `main` 已同步且 `158 passed; 0 failed`，`/Applications/MindCraft.app` 已就地更新至 `0.3.0`（build 5）。
+
+## Windows x64 交互和构建
+- 首页和编辑器共用窗口按钮。“设置 → 通用 → 隐藏 Windows 标题栏”默认启用，可即时切换。关闭窗口会逐个确认未保存的标签页。
+- 单击主题展开格式栏，单击背景切换到画布选项。位置、缩放、活动画布及格式栏状态保存在本机的 `canvas-views/`。写入中的更新可能在强制结束时丢失，下次启动读取最后一份完整记录。
+- Windows Actions 执行全量测试后构建，Artifact 内程序固定为 `MindCraft.exe`。测试覆盖真实子进程强制终止后的视图恢复、切换画布、点击主题和最小窗口宽度下的窗口按钮。

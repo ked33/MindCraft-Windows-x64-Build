@@ -39,7 +39,7 @@ Update only the affected atlas sections after verified code or project-state cha
 
 ## 3. Build, Test & Packaging Commands
 
-- **Unit tests (all 158 must pass without skipped assertions)**:
+- **Unit tests (all tests must pass without skipped assertions)**:
   ```zsh
   cargo test --locked --manifest-path "app/Cargo.toml"
   ```
@@ -78,6 +78,6 @@ Update only the affected atlas sections after verified code or project-state cha
 
 ## 5. Git & Release Rules
 
-- Always work on feature branches and merge via PRs (`main` is branch-protected).
+- Direct pushes to `main` are allowed. Check the remote tip and use fast-forward updates.
 - Stage files explicitly (`git add <file1> <file2>`); **never** use `git add -A` or `git add --all`.
 - When cutting a release, keep version and build numbers synchronized across `app/Cargo.toml`, `app/Cargo.lock`, `app/packaging/Info.plist`, `CHANGELOG.md`, `README.md`, `app/README.md`, and `docs/atlas/`.

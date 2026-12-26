@@ -37,9 +37,9 @@ jobs:
         with:
           workspaces: app
 
-      - name: Compile test binaries
+      - name: Run all Windows tests
         working-directory: app
-        run: cargo test --locked --target $env:RUST_TARGET --no-run
+        run: cargo test --locked --target $env:RUST_TARGET
 
       - name: Build release executable
         working-directory: app
@@ -70,7 +70,7 @@ jobs:
 
           $dist = Join-Path $PWD 'dist'
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          $executableName = "$artifactName.exe"
+          $executableName = 'MindCraft.exe'
           $executable = Join-Path $dist $executableName
           Copy-Item -LiteralPath $binary -Destination $executable
           Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $dist 'LICENSE')

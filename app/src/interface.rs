@@ -5,6 +5,7 @@ use crate::{
 use eframe::egui::{self, *};
 use std::sync::Arc;
 
+pub(crate) const INSPECTOR_WIDTH: f32 = 276.;
 const INK: Color32 = Color32::from_rgb(43, 46, 53);
 const MUTED: Color32 = Color32::from_rgb(102, 107, 116);
 const LINE: Color32 = Color32::from_rgb(225, 226, 230);
@@ -425,6 +426,36 @@ mod chrome_tests {
     }
 
     #[test]
+    fn frameless_window_buttons_work_at_minimum_width() {
+        let ctx = Context::default();
+        style(&ctx);
+        let mut editor = Editor::new(None, None);
+        editor.custom_title_bar = true;
+        let mut frame = |events| {
+            let output = ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 460.))),
+                events,
+                ..Default::default()
+            }, |ctx| editor.command_bar(ctx));
+            output.viewport_output[&ViewportId::ROOT].commands.clone()
+        };
+        frame(vec![]);
+        for (x, expected) in [
+            (675., ViewportCommand::Minimized(true)),
+            (705., ViewportCommand::Maximized(true)),
+            (735., ViewportCommand::Close),
+        ] {
+            let pos = pos2(x, 22.);
+            let button = |pressed| Event::PointerButton {
+                pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+            };
+            frame(vec![Event::PointerMoved(pos), button(true)]);
+            let commands = frame(vec![button(false)]);
+            assert!(commands.contains(&expected), "missing {expected:?} in {commands:?}");
+        }
+    }
+
+    #[test]
     fn floating_controls_fit_and_receive_pointer_events() {
         let ctx = Context::default();
         style(&ctx);
@@ -607,14 +638,18 @@ impl Editor {
         let native_inset = if cfg!(target_os = "macos") { 84.0 } else { 0.0 };
         let range = !self.selection.is_empty() && !self.selection.iter().any(|id| id == text(&self.sheet()["rootTopic"], "id"));
         let show_center = width >= 660.0;
-        let center_w = 256.0_f32;
+        // Seven 32pt tools, one 40pt insert button and seven 2pt gaps.
+        let center_w = 278.0_f32;
 
         TopBottomPanel::top("editor-toolbar")
             .exact_height(44.0)
             .frame(Frame::new().fill(p.bar_bg).inner_margin(Margin::symmetric(10, 0)))
             .show_separator_line(false)
             .show(ctx, |ui| {
-                let bar = ui.max_rect();
+                let mut bar = ui.max_rect();
+                if self.custom_title_bar {
+                    bar.max.x = crate::window_chrome::title_bar(ui, bar, p.ink, p.hover_bg);
+                }
                 ui.painter().hline(0.0..=width, bar.bottom() - 0.5, Stroke::new(1.0_f32, p.line));
                 let center_rect = Rect::from_center_size(pos2(width * 0.5, bar.center().y), vec2(center_w, bar.height()));
 
@@ -632,7 +667,7 @@ impl Editor {
                         let title = self.path.as_ref().and_then(|p| p.file_stem()).and_then(|s| s.to_str())
                             .unwrap_or(text(&self.sheet()["rootTopic"], "title"));
                         let title = if title.is_empty() { "未命名导图" } else { title };
-                        let reserve = if left_rect.width() >= 250.0 { 150.0 } else { 112.0 };
+                        let reserve = if left_rect.width() >= 250.0 { 178.0 } else { 144.0 };
                         let title_cap = (left_rect.width() - reserve).clamp(32.0, 170.0);
                         let doc_label = if self.dirty { format!("● {title}") } else { title.to_owned() };
                         let doc_btn = caption(ui, &doc_label, title_cap, false, true)
@@ -974,7 +1009,7 @@ impl Editor {
         if self.panel != Panel::None {
             let fill = if self.panel == Panel::Format { p.card_format } else { p.sidebar_bg };
             SidePanel::right("properties")
-                .exact_width(276.)
+                .exact_width(INSPECTOR_WIDTH)
                 .resizable(false)
                 .show_separator_line(true)
                 .frame(Frame::new().fill(fill).inner_margin(Margin::symmetric(12, 10)))
@@ -1264,6 +1299,9 @@ impl Editor {
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.update_workspace(ctx, |_| {});
+        if ctx.input(|i| i.viewport().close_requested()) && !self.close_ok && !self.confirm() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
     }
 }
 
@@ -1320,9 +1358,6 @@ impl Editor {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             ctx.request_repaint();
-        }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.close_ok && !self.confirm() {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
     }
 }

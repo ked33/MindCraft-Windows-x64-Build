@@ -1,6 +1,7 @@
 # Development Rules
 
-- **Test Command**: `cargo test --manifest-path "app/Cargo.toml"` (all 158 unit tests must pass without skipped assertions).
+- **Windows x64** — `.github/workflows/build-windows-x64.yml` runs the entire locked test suite for `x86_64-pc-windows-msvc` before building Release. The artifact contains `MindCraft.exe`, `SHA256SUMS.txt` and both license notices.
+- **Test Command** — `cargo test --locked --manifest-path "app/Cargo.toml"` (all tests must pass without skipped assertions).
 - **Release Check**: `cargo check --release --manifest-path "app/Cargo.toml"`.
 - **Packaging**: `app/package.zsh` builds the macOS `.app` bundle.
 - **UI & Theme Rules**:

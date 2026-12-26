@@ -480,6 +480,12 @@ impl Library {
 
             let x = side.right() + 24.; let right = bounds.right() - 24.; let top = bounds.top();
             let topbar_h = 52.0;
+            let action_right = if self.settings.custom_title_bar() {
+                let bar = Rect::from_min_max(bounds.min, pos2(bounds.right() - 10., top + topbar_h));
+                crate::window_chrome::title_bar(ui, bar, pal.text, pal.selected) - 10.
+            } else {
+                right
+            };
             ui.painter().hline(side.right()..=bounds.right(), top + topbar_h, Stroke::new(1_f32, pal.line));
             if cfg!(target_os = "macos") && !self.searching {
                 let drag_top = Rect::from_min_max(pos2(side.right(), top), pos2((right - 160.0).max(side.right()), top + topbar_h));
@@ -490,7 +496,7 @@ impl Library {
             text_left(ui, pos2(x, top + topbar_h * 0.5), &self.page.title(), 17., pal.text, true);
 
             // Top-right primary CTA ("+ 新建导图") + search button
-            let new_btn = Rect::from_min_size(pos2(right - 92., top + 11.), vec2(92., 30.));
+            let new_btn = Rect::from_min_size(pos2(action_right - 92., top + 11.), vec2(92., 30.));
             let nr = click(ui, new_btn, "新建导图");
             ui.painter().rect_filled(new_btn, 8., if nr.hovered() { pal.accent_hover } else { pal.accent });
             text_left(ui, pos2(new_btn.left() + 14., new_btn.center().y), "+ 新建导图", 12.5, Color32::WHITE, true);
@@ -881,19 +887,26 @@ mod tests {
         assert_eq!(click_at(pos2(515.,120.),&mut lib),None);assert_eq!(lib.selected,Some(Choice::Demo));
         assert_eq!(frame(vec![Event::Key{key:Key::Enter,physical_key:None,pressed:true,repeat:false,modifiers:Modifiers::NONE}],&mut lib),Some(Choice::Demo));
         frame(vec![Event::Key{key:Key::Enter,physical_key:None,pressed:false,repeat:false,modifiers:Modifiers::NONE}],&mut lib);
-        assert_eq!(click_at(pos2(930.,26.),&mut lib),Some(Choice::New));
-        assert_eq!(click_at(pos2(90.,146.),&mut lib),Some(Choice::Open));
+        let action_right = if lib.settings.custom_title_bar() {
+            1000. - 20. - crate::window_chrome::BUTTONS_WIDTH
+        } else {
+            1000. - 24.
+        };
+        let nav_top = if cfg!(target_os = "macos") { 90. } else { 54. };
+        let nav = |offset: f32| pos2(90., nav_top + offset);
+        assert_eq!(click_at(pos2(action_right - 46.,26.),&mut lib),Some(Choice::New));
+        assert_eq!(click_at(nav(56.),&mut lib),Some(Choice::Open));
         assert_eq!(click_at(pos2(90.,686.),&mut lib),Some(Choice::Resume));
-        assert_eq!(click_at(pos2(90.,278.),&mut lib),None);assert_eq!(lib.page,Page::Stars);
+        assert_eq!(click_at(nav(188.),&mut lib),None);assert_eq!(lib.page,Page::Stars);
         assert_eq!(click_at(pos2(323.,120.),&mut lib),None);
-        click_at(pos2(90.,314.),&mut lib);assert_eq!(lib.page,Page::Examples);
+        click_at(nav(224.),&mut lib);assert_eq!(lib.page,Page::Examples);
         time.set(time.get()+1.);
         assert_eq!(click_at(pos2(323.,120.),&mut lib),None);assert_eq!(lib.selected,Some(Choice::Demo));
         assert_eq!(click_at(pos2(323.,120.),&mut lib),Some(Choice::Demo));
-        click_at(pos2(90.,194.),&mut lib);assert!(!lib.expanded);
-        click_at(pos2(90.,194.),&mut lib);assert!(lib.expanded);
-        click_at(pos2(90.,230.),&mut lib);assert_eq!(lib.page,Page::All);
-        click_at(pos2(90.,110.),&mut lib);click_at(pos2(860.,26.),&mut lib);assert!(lib.searching);
+        click_at(nav(104.),&mut lib);assert!(!lib.expanded);
+        click_at(nav(104.),&mut lib);assert!(lib.expanded);
+        click_at(nav(140.),&mut lib);assert_eq!(lib.page,Page::All);
+        click_at(nav(20.),&mut lib);click_at(pos2(action_right - 116.,26.),&mut lib);assert!(lib.searching);
         frame(vec![Event::Text("城市".into())],&mut lib);assert_eq!(lib.query,"城市");
     }
 
