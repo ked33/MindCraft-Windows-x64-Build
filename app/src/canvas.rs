@@ -984,8 +984,15 @@ struct NavigatorLayout {
     view: View,
 }
 
+impl NavigatorLayout {
+    fn viewport(self, area: Rect, canvas: View) -> Rect {
+        let visible = Rect::from_min_max(canvas.world(area.min), canvas.world(area.max));
+        self.view.rect(visible).intersect(self.inner)
+    }
+}
+
 fn navigator_layout(area: Rect, map: &Map, view: View) -> Option<NavigatorLayout> {
-    if area.width() < 160. || area.height() < 120. {
+    if view.z <= NAVIGATOR_ZOOM_THRESHOLD || area.width() < 160. || area.height() < 120. {
         return None;
     }
     let mut bounds = map.bounds();
@@ -996,10 +1003,6 @@ fn navigator_layout(area: Rect, map: &Map, view: View) -> Option<NavigatorLayout
         return None;
     }
     let bounds = bounds.expand(18.);
-    let needs_navigator = view.z > NAVIGATOR_ZOOM_THRESHOLD;
-    if !needs_navigator {
-        return None;
-    }
     let width = NAVIGATOR_WIDTH.min(area.width() - NAVIGATOR_MARGIN * 2.);
     let height = NAVIGATOR_HEIGHT.min(area.height() - NAVIGATOR_MARGIN * 2.);
     if width < 140. || height < 86. {
@@ -1020,7 +1023,7 @@ fn navigator_layout(area: Rect, map: &Map, view: View) -> Option<NavigatorLayout
 }
 
 fn navigator_pan(layout: NavigatorLayout, pointer: Pos2, grab: Vec2, zoom: f32) -> Vec2 {
-    let center = layout.view.world(pointer) - grab;
+    let center = layout.view.world(layout.inner.clamp(pointer)) - grab;
     -center.to_vec2() * zoom
 }
 
@@ -1229,6 +1232,7 @@ impl Canvas {
             self.inspector_pan = 0.;
             self.sheet = Some(key.to_owned());
             self.drag = None;
+            self.navigator_grab = None;
             self.summary_grab = None;
             self.marquee = None;
             self.editing = None;
@@ -1264,24 +1268,26 @@ impl Canvas {
         }
         self.zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let pointer = ui.input(|i| i.pointer.interact_pos());
-        if !self.show_navigator {
-            self.navigator_grab = None;
-        }
         let base_view = View { origin: area.center() + self.pan, z: self.zoom };
         let navigator = self.show_navigator.then(|| navigator_layout(area, map, base_view)).flatten();
-        if let Some(layout) = navigator {
-            let _navigator_response = ui.interact(layout.outer, response.id.with("canvas-navigator"), egui::Sense::click_and_drag());
+        if navigator.is_none() || !ui.is_enabled() {
+            self.navigator_grab = None;
         }
-        let pointer_in_navigator = navigator.is_some_and(|layout| pointer.is_some_and(|pt| layout.outer.contains(pt)));
-        let mut navigator_interaction = self.navigator_grab.is_some() || pointer_in_navigator;
+        let pointer_in_navigator = navigator.is_some_and(|layout| {
+            ui.is_enabled() && ui.rect_contains_pointer(layout.outer) && !response.context_menu_opened()
+        });
+        let navigator_interaction = self.navigator_grab.is_some() || pointer_in_navigator;
         if pointer_in_navigator && ui.input(|i| i.pointer.primary_pressed()) {
             if let (Some(layout), Some(pt)) = (navigator, pointer) {
-                let center = base_view.world(area.center());
-                self.navigator_grab = Some(layout.view.world(pt) - center);
+                // Grab the viewport where pressed. A press outside it jumps to that point.
+                self.navigator_grab = Some(if layout.viewport(area, base_view).contains(pt) {
+                    layout.view.world(pt) - base_view.world(area.center())
+                } else {
+                    Vec2::ZERO
+                });
                 self.panning = false;
                 self.drag = None;
                 self.marquee = None;
-                navigator_interaction = true;
             }
         }
         if let (Some(layout), Some(grab), Some(pt)) = (navigator, self.navigator_grab, pointer) {
@@ -1290,7 +1296,7 @@ impl Canvas {
                 self.inspector_pan = 0.;
             }
         }
-        if ui.input(|i| i.pointer.primary_released()) {
+        if self.navigator_grab.is_some() && !ui.input(|i| i.pointer.primary_down()) {
             self.navigator_grab = None;
         }
         if navigator_interaction {
@@ -1494,7 +1500,7 @@ impl Canvas {
                 }
             }
         } else if let Some(ref rid) = self.selected_rel {
-            if let (Some(pt), Some(rel)) = (pointer, relations.iter().find(|r| r.id == rid)) {
+            if let (Some(pt), Some(rel)) = (pointer.filter(|_| canvas_pointer), relations.iter().find(|r| r.id == rid)) {
                 for (hi, cp) in [rel.points[1], rel.points[2]].into_iter().enumerate() {
                     if view.screen(cp).distance(pt) <= 8. {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
@@ -1704,7 +1710,7 @@ impl Canvas {
             let near = hover_pt.is_some_and(|pt|n.rect.expand(20.).contains(pt));
             let tex = n.image.as_ref().and_then(|im|self.images.visible(ui.ctx(),doc,&im.member));
             let dimmed = self.highlight_ids.as_ref().is_some_and(|set| !set.is_empty() && !set.contains(n.id()));
-            draw_topic(&p, n, view, selected_ids.iter().any(|id| id == n.id()), target==Some(i)||asset_target==Some(i), near, editing, tex, Some((sheet,doc)), dimmed, dark_paper);
+            draw_topic(&p, n, view, selected_set.contains(n.id()), target==Some(i)||asset_target==Some(i), near, editing, tex, Some((sheet,doc)), dimmed, dark_paper);
         }
         let unit=view.z.max(1.);
         let cyan=FOCUS;
@@ -1720,7 +1726,7 @@ impl Canvas {
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(if child {"添加子主题"} else {"添加同级主题"});
             let hovered=btn.hovered();
-            if btn.clicked() { actions.push(if child {Action::Child(selected.into())} else {Action::Sibling(selected.into())}); }
+            if canvas_pointer && btn.clicked() { actions.push(if child {Action::Child(selected.into())} else {Action::Sibling(selected.into())}); }
             p.circle_filled(c,radius,if hovered {Color::from_rgb(43,126,218)} else {Color::from_rgb(71,158,237)});
             let line=Stroke::new(radius*0.15,Color::WHITE);
             for axis in [vec2(arm,0.),vec2(0.,arm)] {p.line_segment([c-axis,c+axis],line);}
@@ -1824,9 +1830,11 @@ impl Canvas {
                 }
             }
         }
-        if self.show_navigator {
-            if let Some(layout) = navigator_layout(area, map, view) {
-                paint_navigator(&p, layout, map, view, area, selected_ids, paper, dark_paper);
+        if self.show_navigator && view.z > NAVIGATOR_ZOOM_THRESHOLD {
+            // The wheel can cross the visibility threshold during this frame.
+            if let Some(layout) = navigator.or_else(|| navigator_layout(area, map, view)) {
+                let _ = ui.interact(layout.outer, response.id.with("canvas-navigator"), egui::Sense::click_and_drag());
+                paint_navigator(&p, layout, map, view, area, &selected_set, paper, dark_paper);
             }
         }
         for (j, r) in saved_rects {
@@ -1843,7 +1851,7 @@ fn paint_navigator(
     map: &Map,
     view: View,
     area: Rect,
-    selected_ids: &[String],
+    selected_ids: &std::collections::HashSet<&str>,
     paper: Color,
     dark_paper: bool,
 ) {
@@ -1880,7 +1888,7 @@ fn paint_navigator(
             node.fill.gamma_multiply(0.9)
         };
         navigator_painter.rect_filled(rect, 1.2, fill);
-        if selected_ids.iter().any(|id| id == node.id()) {
+        if selected_ids.contains(node.id()) {
             navigator_painter.rect_stroke(rect.expand(0.6), 1.2, Stroke::new(1.2, FOCUS), egui::StrokeKind::Outside);
         }
     }
@@ -1891,8 +1899,7 @@ fn paint_navigator(
         egui::StrokeKind::Inside,
     );
 
-    let viewport = Rect::from_min_max(view.world(area.min), view.world(area.max));
-    let viewport = layout.view.rect(viewport).intersect(layout.inner);
+    let viewport = layout.viewport(area, view);
     if viewport.is_positive() {
         navigator_painter.rect_filled(viewport, 2., Color::from_rgba_unmultiplied(217, 70, 78, 24));
         navigator_painter.rect_stroke(viewport, 2., Stroke::new(1.4, FOCUS), egui::StrokeKind::Inside);
@@ -3523,9 +3530,12 @@ mod tests {
     #[test]
     fn navigator_fits_the_map_and_centers_the_canvas_at_the_grabbed_point() {
         let sheet = json!({
-            "rootTopic": { "id": "root", "title": "Root", "children": { "attached": [
-                { "id": "a", "title": "Alpha" }, { "id": "b", "title": "Beta" }
-            ] }
+            "rootTopic": {
+                "id": "root", "title": "Root",
+                "children": { "attached": [
+                    { "id": "a", "title": "Alpha" }, { "id": "b", "title": "Beta" }
+                ] }
+            }
         });
         let ctx = egui::Context::default();
         crate::interface::style(&ctx);
@@ -3545,6 +3555,60 @@ mod tests {
             let centered = View { origin: area.center() + pan, z: zoom }.world(area.center());
             assert!((centered - target).length() < 0.01);
         });
+    }
+
+    #[test]
+    fn navigator_click_recovers_an_offscreen_map_and_drag_preserves_the_grab_point() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let doc = Document::blank();
+        let sheet = json!({"rootTopic": {"id": "r", "title": "Root"}});
+        let mut canvas = Canvas::default();
+        let frame = |canvas: &mut Canvas, events| {
+            let mut area = Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    area = ui.available_rect_before_wrap();
+                    let actions = canvas.show(ui, &sheet, "r", &mut None, &doc);
+                    assert!(actions.is_empty(), "navigator dispatched {actions:?}");
+                });
+            });
+            area
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        frame(&mut canvas, vec![]);
+        canvas.zoom = 2.;
+        canvas.pan = vec2(2000., 0.);
+        let area = frame(&mut canvas, vec![]);
+        let view = View { origin: area.center() + canvas.pan, z: canvas.zoom };
+        let map = &canvas.layout_cache.as_ref().unwrap().map;
+        let layout = navigator_layout(area, map, view).unwrap();
+        let target = map.nodes[0].rect.center();
+        let point = layout.view.screen(target);
+        assert!(!layout.viewport(area, view).contains(point));
+        frame(&mut canvas, vec![Event::PointerMoved(point), button(point, true)]);
+        frame(&mut canvas, vec![button(point, false)]);
+        assert!((canvas.pan + target.to_vec2() * canvas.zoom).length() < 0.01);
+        assert!(canvas.navigator_grab.is_none());
+
+        let start = point + vec2(6., 3.);
+        let end = start + vec2(16., -8.);
+        let before = canvas.pan;
+        frame(&mut canvas, vec![Event::PointerMoved(start), button(start, true)]);
+        assert!((canvas.pan - before).length() < 0.01);
+        frame(&mut canvas, vec![Event::PointerMoved(end)]);
+        frame(&mut canvas, vec![button(end, false)]);
+        let expected = before - (end - start) * (canvas.zoom / layout.view.z);
+        assert!((canvas.pan - expected).length() < 0.01);
+        assert!(canvas.navigator_grab.is_none());
+        assert_eq!(canvas.layout_builds, 1);
     }
 
     #[test]
