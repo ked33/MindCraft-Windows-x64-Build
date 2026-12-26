@@ -1014,11 +1014,7 @@ impl Editor {
             ui.horizontal(|ui| {
                 row_label(ui, "彩虹分支", w - 44.);
                 if tiny_switch(ui, &mut enabled, "彩虹分支") {
-                    if enabled {
-                        self.choose_palette(self.canvas.palette.min(3));
-                    } else {
-                        self.map_property(MapTarget::Sheet, "multi-line-colors", "none");
-                    }
+                    self.set_rainbow(enabled);
                 }
             });
             ui.horizontal(|ui| {

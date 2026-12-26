@@ -97,9 +97,11 @@ fn map_preview(ui: &mut Ui, name: &str, value: &str, colors: &[Color32], w: f32,
         ),
         egui::StrokeKind::Inside,
     );
+    let label_width = p.layout_no_wrap(value.to_owned(), FontId::proportional(13.), ui.visuals().text_color()).size().x;
+    let swatch_width = (w - label_width - 42.).clamp(36., 86.);
     let sw = Rect::from_center_size(
-        pos2(r.left() + 51., r.center().y),
-        vec2(86., if tall { 36. } else { 12. }),
+        pos2(r.left() + 8. + swatch_width * 0.5, r.center().y),
+        vec2(swatch_width, if tall { 36. } else { 12. }),
     );
     if colors.is_empty() {
         p.rect_filled(sw, 2., if dark { Color32::from_rgb(56, 61, 72) } else { color(0xf2f2f2) });
@@ -413,13 +415,7 @@ impl Editor {
             self.map_update_property(MapTarget::Global, "line-width", &s);
         }
         if map_switch(ui, "彩虹分支", rainbow) {
-            if rainbow {
-                self.map_property(MapTarget::Sheet, "multi-line-colors", "none");
-            } else if !scheme.is_empty() && scheme != "none" {
-                self.map_property(MapTarget::Sheet, "multi-line-colors", &scheme);
-            } else {
-                self.choose_palette(self.canvas.palette);
-            }
+            self.set_rainbow(!rainbow);
         }
         if !rainbow {
             let value = text(&self.root()["style"]["properties"], "line-color");

@@ -50,7 +50,6 @@ fn normalized(bytes:Vec<u8>)->Result<Vec<u8>> {
 
 fn app_root(isolated:bool)->Option<PathBuf>{
     if cfg!(test) {return None;}
-    if let Some(path)=std::env::var_os("MINDCRAFT_MARKER_LIBRARY"){return Some(PathBuf::from(path)).filter(|p|p.is_absolute());}
     if isolated{return None;}
     crate::paths::subdir("markers")
 }

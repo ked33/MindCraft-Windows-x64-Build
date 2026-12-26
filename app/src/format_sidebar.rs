@@ -194,6 +194,20 @@ impl Editor {
         style["properties"][key] = json!(value);
         true
     }
+    fn set_rainbow(&mut self, enabled: bool) {
+        if !enabled {
+            self.map_property(MapTarget::Sheet, "multi-line-colors", "none");
+            return;
+        }
+        let scheme = self.map_prop(MapTarget::Sheet, "color-list");
+        if !matches!(scheme, "" | "none") {
+            let colors = scheme.to_owned();
+            self.map_property(MapTarget::Sheet, "multi-line-colors", &colors);
+        } else {
+            self.choose_palette(self.canvas.palette);
+        }
+    }
+
     fn choose_palette(&mut self, k: usize) {
         self.map_scheme(Some(k), &palette_text(k));
     }
@@ -378,6 +392,22 @@ mod tests {
         assert_eq!(e.sheet()["theme"]["map"]["properties"]["svg:fill"],"#2E3440");
         e.choose_palette(1);
         assert!(e.sheet()["theme"]["map"]["properties"]["svg:fill"].is_null());
+    }
+
+    #[test]
+    fn toggling_rainbow_keeps_extended_and_custom_colors() {
+        let mut e = Editor::new(None,None);
+        e.choose_palette(palettes::COUNT-1);
+        let before = e.sheet().clone();
+        e.set_rainbow(false);
+        assert_eq!(e.map_prop(MapTarget::Sheet,"multi-line-colors"),"none");
+        e.set_rainbow(true);
+        assert_eq!(e.sheet(),&before);
+        e.map_scheme(None,"#234567 #CDEFFF");
+        let before = e.sheet().clone();
+        e.set_rainbow(false);
+        e.set_rainbow(true);
+        assert_eq!(e.sheet(),&before);
     }
 
     #[test]
