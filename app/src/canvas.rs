@@ -14,6 +14,12 @@ mod navigation;
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 5.0;
+const NAVIGATOR_ZOOM_THRESHOLD: f32 = 1.01;
+const NAVIGATOR_WIDTH: f32 = 196.0;
+const NAVIGATOR_HEIGHT: f32 = 132.0;
+const NAVIGATOR_MARGIN: f32 = 12.0;
+const NAVIGATOR_INSET: f32 = 6.0;
+const NAVIGATOR_EDGE_LIMIT: usize = 1200;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -55,6 +61,7 @@ pub struct Canvas {
     selected_rel: Option<String>,
     rel_grab: Option<(String, usize)>,
     panning: bool,
+    navigator_grab: Option<Vec2>,
     drag_cancelled: bool,
     menu: (Option<String>, Pos2),
     editing: Option<egui::Id>,
@@ -65,6 +72,8 @@ pub struct Canvas {
     images: ImageCache,
     pub(crate) highlight_ids: Option<std::collections::HashSet<String>>,
     pub wheel_zoom: bool,
+    pub wheel_sensitivity: f32,
+    pub show_navigator: bool,
     pub show_quick_add: bool,
     layout_cache: Option<LayoutCache>,
     #[cfg(test)]
@@ -76,7 +85,8 @@ impl Default for Canvas {
         Self { views: Default::default(), inspector_sample:None, inspector_widths:HashMap::new(), zoom: 1., pan: Vec2::ZERO, inspector_pan: 0., layout: 0, palette: 0, center_on:None, keyboard_reveal: None, sheet: None,
             pending_fit: true, drag: None, summary_grab:None, marquee: None, selected_rel: None, rel_grab: None, panning: false, drag_cancelled:false, menu: (None, Pos2::ZERO), editing: None,
             title_composing: false, save_after_edit: None, typed_replacement: false, measure_ctx: None, images: Default::default(), highlight_ids: None,
-            wheel_zoom: false, show_quick_add: true, layout_cache: None, #[cfg(test)] layout_builds: 0 }
+            navigator_grab: None,
+            wheel_zoom: false, wheel_sensitivity: 1.0, show_navigator: true, show_quick_add: true, layout_cache: None, #[cfg(test)] layout_builds: 0 }
     }
 }
 
@@ -966,6 +976,65 @@ impl View {
     fn rect(self,r:Rect) -> Rect {Rect::from_min_max(self.screen(r.min),self.screen(r.max))}
 }
 
+#[derive(Clone, Copy)]
+struct NavigatorLayout {
+    outer: Rect,
+    inner: Rect,
+    bounds: Rect,
+    view: View,
+}
+
+fn navigator_layout(area: Rect, map: &Map, view: View) -> Option<NavigatorLayout> {
+    if area.width() < 160. || area.height() < 120. {
+        return None;
+    }
+    let mut bounds = map.bounds();
+    for boundary in &map.boundaries {
+        bounds = bounds.union(boundary.rect);
+    }
+    if !bounds.is_positive() {
+        return None;
+    }
+    let bounds = bounds.expand(18.);
+    let needs_navigator = view.z > NAVIGATOR_ZOOM_THRESHOLD
+        || view.rect(bounds).width() > area.width() * 0.98
+        || view.rect(bounds).height() > area.height() * 0.98;
+    if !needs_navigator {
+        return None;
+    }
+    let width = NAVIGATOR_WIDTH.min(area.width() - NAVIGATOR_MARGIN * 2.);
+    let height = NAVIGATOR_HEIGHT.min(area.height() - NAVIGATOR_MARGIN * 2.);
+    if width < 140. || height < 86. {
+        return None;
+    }
+    let outer = Rect::from_min_size(
+        pos2(area.left() + NAVIGATOR_MARGIN, area.bottom() - NAVIGATOR_MARGIN - height),
+        vec2(width, height),
+    );
+    let inner = outer.shrink(NAVIGATOR_INSET);
+    let scale = (inner.width() / bounds.width()).min(inner.height() / bounds.height());
+    (scale.is_finite() && scale > 0.).then_some(NavigatorLayout {
+        outer,
+        inner,
+        bounds,
+        view: View { origin: inner.center() - bounds.center().to_vec2() * scale, z: scale },
+    })
+}
+
+fn navigator_pan(layout: NavigatorLayout, pointer: Pos2, grab: Vec2, zoom: f32) -> Vec2 {
+    let center = layout.view.world(pointer) - grab;
+    -center.to_vec2() * zoom
+}
+
+fn wheel_pan_delta(scroll: Vec2, shift: bool, sensitivity: f32) -> Vec2 {
+    let sensitivity = sensitivity.clamp(0.25, 4.0);
+    if shift {
+        vec2(if scroll.x.abs() > 0.01 { scroll.x } else { scroll.y }, 0.) * sensitivity
+    } else {
+        scroll * sensitivity
+    }
+}
+
 impl Canvas {
     fn summary_controls(&mut self, ui:&egui::Ui, map:&Map, view:View, selected:&[String], area:Rect, can_pick:bool, actions:&mut Vec<Action>) -> (Vec<Rect>, bool) {
         let mut outlines = vec![];
@@ -1031,6 +1100,8 @@ impl Canvas {
         *self = Self {
             views: std::mem::take(&mut self.views),
             wheel_zoom: self.wheel_zoom,
+            wheel_sensitivity: self.wheel_sensitivity,
+            show_navigator: self.show_navigator,
             show_quick_add: self.show_quick_add,
             ..Default::default()
         };
@@ -1055,7 +1126,7 @@ impl Canvas {
     pub fn fit(&mut self) {self.pending_fit = true;}
     pub fn cancel_drag(&mut self) -> bool {
         if self.summary_grab.is_none() && self.drag.is_none() && self.marquee.is_none()
-            && self.rel_grab.is_none() && !self.panning {
+            && self.rel_grab.is_none() && !self.panning && self.navigator_grab.is_none() {
             return false;
         }
         self.summary_grab = None;
@@ -1063,6 +1134,7 @@ impl Canvas {
         self.marquee = None;
         self.rel_grab = None;
         self.panning = false;
+        self.navigator_grab = None;
         self.drag_cancelled = true;
         true
     }
@@ -1194,20 +1266,56 @@ impl Canvas {
         }
         self.zoom = self.zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let pointer = ui.input(|i| i.pointer.interact_pos());
-        if response.contains_pointer() && !response.context_menu_opened() {
+        if !self.show_navigator {
+            self.navigator_grab = None;
+        }
+        let base_view = View { origin: area.center() + self.pan, z: self.zoom };
+        let navigator = self.show_navigator.then(|| navigator_layout(area, map, base_view)).flatten();
+        if let Some(layout) = navigator {
+            let _navigator_response = ui.interact(layout.outer, response.id.with("canvas-navigator"), egui::Sense::click_and_drag());
+        }
+        let pointer_in_navigator = navigator.is_some_and(|layout| pointer.is_some_and(|pt| layout.outer.contains(pt)));
+        let mut navigator_interaction = self.navigator_grab.is_some() || pointer_in_navigator;
+        if pointer_in_navigator && ui.input(|i| i.pointer.primary_pressed()) {
+            if let (Some(layout), Some(pt)) = (navigator, pointer) {
+                let center = base_view.world(area.center());
+                self.navigator_grab = Some(layout.view.world(pt) - center);
+                self.panning = false;
+                self.drag = None;
+                self.marquee = None;
+                navigator_interaction = true;
+            }
+        }
+        if let (Some(layout), Some(grab), Some(pt)) = (navigator, self.navigator_grab, pointer) {
+            if ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+                self.pan = navigator_pan(layout, pt, grab, self.zoom);
+                self.inspector_pan = 0.;
+            }
+        }
+        if ui.input(|i| i.pointer.primary_released()) {
+            self.navigator_grab = None;
+        }
+        if navigator_interaction {
+            ui.ctx().set_cursor_icon(if self.navigator_grab.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand });
+        }
+        let canvas_pointer = !navigator_interaction;
+        if canvas_pointer && response.contains_pointer() && !response.context_menu_opened() {
             if let Some(pt) = pointer {
-                let (scale, scroll) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta));
+                let (scale, scroll, shift) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.shift));
+                let sensitivity = self.wheel_sensitivity.clamp(0.25, 4.0);
                 if scale != 1. {
                     let z = (self.zoom * scale).clamp(MIN_ZOOM, MAX_ZOOM);
                     let arm = pt - area.center() - self.pan;
                     self.pan += arm*(1. - z/self.zoom); self.zoom = z;
-                } else if self.wheel_zoom && !ui.input(|i| i.modifiers.shift) && scroll.y.abs() > 0.01 {
-                    let factor = (1.0 + scroll.y * 0.0025).clamp(0.75, 1.35);
+                } else if self.wheel_zoom && !shift && scroll.y.abs() > 0.01 {
+                    let factor = (1.0 + scroll.y * 0.0025 * sensitivity).clamp(0.65, 1.5);
                     let z = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
                     let arm = pt - area.center() - self.pan;
                     self.pan += arm * (1. - z / self.zoom);
                     self.zoom = z;
-                } else { self.pan += scroll; }
+                } else {
+                    self.pan += wheel_pan_delta(scroll, shift, sensitivity);
+                }
             }
         }
         if let Some(n) = self.center_on.take().and_then(|id| map.index_of(&id).map(|i| &map.nodes[i])) {
@@ -1219,11 +1327,11 @@ impl Canvas {
         let middle = egui::PointerButton::Middle;
         if ui.input(|i|i.key_pressed(egui::Key::Escape) || !i.focused) {self.cancel_drag();}
         let (summary_outlines,summary_hover)=self.summary_controls(ui,map,view,selected_ids,area,
-            response.contains_pointer() && !self.drag_cancelled && self.drag.is_none() && !self.panning && edit.is_none(),&mut actions);
-        let topic_lift = response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down() && i.pointer.press_origin().zip(pointer).is_some_and(|(start,now)| (now-start).abs().max_elem()>4.));
-        let pan_drag = response.drag_started_by(middle)
+            canvas_pointer && response.contains_pointer() && !self.drag_cancelled && self.drag.is_none() && !self.panning && edit.is_none(),&mut actions);
+        let topic_lift = canvas_pointer && response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down() && i.pointer.press_origin().zip(pointer).is_some_and(|(start,now)| (now-start).abs().max_elem()>4.));
+        let pan_drag = canvas_pointer && (response.drag_started_by(middle)
             || response.drag_started_by(egui::PointerButton::Secondary)
-            || (topic_lift && ui.input(|s| s.key_down(egui::Key::Space)));
+            || (topic_lift && ui.input(|s| s.key_down(egui::Key::Space))));
         let freeform = sheet["mindcraftFreeform"] == true;
         if self.summary_grab.is_none() && self.drag.is_none() && self.marquee.is_none() && !self.panning && !self.drag_cancelled && (topic_lift || pan_drag) {
             if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
@@ -1258,20 +1366,22 @@ impl Canvas {
                 }
             }
         }
-        if self.panning {
+        if self.panning && canvas_pointer {
             self.pan += response.drag_delta(); view.origin = area.center()+self.pan;
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
         let mut target = None;
         let mut insertion = None;
         if self.drag.is_some() {
-            if let Some(pt) = pointer.filter(|pt| area.contains(*pt)) {
-                let edge = 46.0;
-                let pull = |d: f32| if d < edge { (1. - d/edge).powi(2) * 9. } else { 0. };
-                let drift = vec2(pull(pt.x - area.left()) - pull(area.right() - pt.x), pull(pt.y - area.top()) - pull(area.bottom() - pt.y));
-                if drift != vec2(0., 0.) {
-                    self.pan += drift;
-                    view.origin = area.center() + self.pan;
+            if canvas_pointer {
+                if let Some(pt) = pointer.filter(|pt| area.contains(*pt)) {
+                    let edge = 46.0;
+                    let pull = |d: f32| if d < edge { (1. - d/edge).powi(2) * 9. } else { 0. };
+                    let drift = vec2(pull(pt.x - area.left()) - pull(area.right() - pt.x), pull(pt.y - area.top()) - pull(area.bottom() - pt.y));
+                    if drift != vec2(0., 0.) {
+                        self.pan += drift;
+                        view.origin = area.center() + self.pan;
+                    }
                 }
             }
         }
@@ -1344,7 +1454,7 @@ impl Canvas {
                 }
             }
         }
-        let hover_pt = pointer.filter(|pt| area.contains(*pt) && response.contains_pointer()).map(|pt|view.world(pt));
+        let hover_pt = pointer.filter(|pt| canvas_pointer && area.contains(*pt) && response.contains_pointer()).map(|pt|view.world(pt));
         let hit = hover_pt.and_then(|pt|map.hit(pt,0..0));
         let click_hit = hit.or_else(|| hover_pt.and_then(|pt|hit_summary(map,pt,4./view.z)));
         let asset_target=hit.filter(|_| response.dnd_hover_payload::<crate::editor::marker_sidebar::SidebarAsset>().is_some());
@@ -1407,7 +1517,7 @@ impl Canvas {
                 })
             }).map(|r| r.id.to_owned())
         });
-        if self.summary_grab.is_none() && self.drag.is_none() && self.rel_grab.is_none() && !self.drag_cancelled && (response.clicked_by(egui::PointerButton::Primary) || response.double_clicked()) {
+        if canvas_pointer && self.summary_grab.is_none() && self.drag.is_none() && self.rel_grab.is_none() && !self.drag_cancelled && (response.clicked_by(egui::PointerButton::Primary) || response.double_clicked()) {
             if let Some(i) = badge {actions.push(Action::Toggle(map.nodes[i].id().into()));}
             else if let Some(i) = click_hit {
                 self.selected_rel = None;
@@ -1428,7 +1538,7 @@ impl Canvas {
             } else if response.double_clicked() {if let Some(pt)=hover_pt {actions.push(Action::Float(pt.x,pt.y));}}
             else { self.selected_rel = None; actions.push(Action::CanvasBackground); }
         }
-        if response.secondary_clicked() {
+        if canvas_pointer && response.secondary_clicked() {
             if hit.is_none() && rel_hit.is_some() {
                 self.selected_rel = rel_hit;
                 self.menu = (None, hover_pt.unwrap_or(Pos2::ZERO));
@@ -1437,7 +1547,7 @@ impl Canvas {
                 if let Some(id)=&self.menu.0 {actions.push(Action::Select(id.clone()));}
             }
         }
-        response.context_menu(|ui| {
+        if canvas_pointer { response.context_menu(|ui| {
             use crate::shortcuts::{Bindings,Command as C};
             let keys = Bindings::current(ui.ctx());
             ui.spacing_mut().item_spacing = vec2(0., 2.);
@@ -1550,7 +1660,7 @@ impl Canvas {
                     self.fit(); ui.close_menu();
                 }
             }
-        });
+        }); }
         if let Some((a, b)) = self.marquee {
             let r = Rect::from_two_pos(a, b);
             p.rect(r, 2., Color::from_rgba_unmultiplied(217, 70, 78, 28), Stroke::new(1.2_f32, FOCUS), egui::StrokeKind::Inside);
@@ -1716,11 +1826,78 @@ impl Canvas {
                 }
             }
         }
+        if self.show_navigator {
+            if let Some(layout) = navigator_layout(area, map, view) {
+                paint_navigator(&p, layout, map, view, area, selected_ids, paper, dark_paper);
+            }
+        }
         for (j, r) in saved_rects {
             map.nodes[j].rect = r;
         }
         self.layout_cache = Some(cached);
         actions
+    }
+}
+
+fn paint_navigator(
+    p: &Painter,
+    layout: NavigatorLayout,
+    map: &Map,
+    view: View,
+    area: Rect,
+    selected_ids: &[String],
+    paper: Color,
+    dark_paper: bool,
+) {
+    let panel = if dark_paper { Color::from_rgb(31, 34, 42) } else { Color::from_rgb(250, 251, 253) };
+    let shadow = Color::from_rgba_unmultiplied(0, 0, 0, if dark_paper { 80 } else { 36 });
+    p.rect_filled(layout.outer.translate(vec2(0., 3.)), 8., shadow);
+    p.rect_filled(layout.outer, 8., panel);
+    p.rect_stroke(
+        layout.outer,
+        8.,
+        Stroke::new(1., if dark_paper { Color::from_rgb(75, 80, 92) } else { Color::from_rgb(211, 216, 224) }),
+        egui::StrokeKind::Inside,
+    );
+
+    let navigator_painter = p.with_clip_rect(layout.inner);
+    navigator_painter.rect_filled(layout.inner, 4., paper.gamma_multiply(if dark_paper { 0.72 } else { 0.98 }));
+    if map.nodes.len() <= NAVIGATOR_EDGE_LIMIT {
+        for node in map.nodes.iter().filter(|node| node.parent.is_some()) {
+            let Some(parent) = node.parent.map(|index| &map.nodes[index]) else { continue; };
+            navigator_painter.line_segment(
+                [layout.view.screen(parent.rect.center()), layout.view.screen(node.rect.center())],
+                Stroke::new(0.65, node.line.color.gamma_multiply(0.72)),
+            );
+        }
+    }
+    for node in &map.nodes {
+        let rect = layout.view.rect(node.rect).intersect(layout.inner);
+        if !rect.is_positive() {
+            continue;
+        }
+        let fill = if node.fill == Color::TRANSPARENT {
+            node.accent.gamma_multiply(0.82)
+        } else {
+            node.fill.gamma_multiply(0.9)
+        };
+        navigator_painter.rect_filled(rect, 1.2, fill);
+        if selected_ids.iter().any(|id| id == node.id()) {
+            navigator_painter.rect_stroke(rect.expand(0.6), 1.2, Stroke::new(1.2, FOCUS), egui::StrokeKind::Outside);
+        }
+    }
+    navigator_painter.rect_stroke(
+        layout.view.rect(layout.bounds),
+        3.,
+        Stroke::new(0.7, if dark_paper { Color::from_rgb(118, 124, 138) } else { Color::from_rgb(176, 184, 196) }),
+        egui::StrokeKind::Inside,
+    );
+
+    let viewport = Rect::from_min_max(view.world(area.min), view.world(area.max));
+    let viewport = layout.view.rect(viewport).intersect(layout.inner);
+    if viewport.is_positive() {
+        navigator_painter.rect_filled(viewport, 2., Color::from_rgba_unmultiplied(217, 70, 78, 24));
+        navigator_painter.rect_stroke(viewport, 2., Stroke::new(1.4, FOCUS), egui::StrokeKind::Inside);
     }
 }
 
@@ -3343,6 +3520,41 @@ mod tests {
         assert!(dash_dot_count > dash_count / 2, "点划线每周期有两段，不应比虚线少一半以上");
         assert_ne!(dash_count, dash_dot_count, "点划线必须与普通虚线区分开");
         assert!((painted_len(&dash_dot) - 220. * 8. / 13.).abs() < 10., "点划线覆盖率不对");
+    }
+
+    #[test]
+    fn navigator_fits_the_map_and_centers_the_canvas_at_the_grabbed_point() {
+        let sheet = json!({
+            "rootTopic": { "id": "root", "title": "Root", "children": { "attached": [
+                { "id": "a", "title": "Alpha" }, { "id": "b", "title": "Beta" }
+            ] }
+        });
+        let ctx = egui::Context::default();
+        crate::interface::style(&ctx);
+        let _ = ctx.run(egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))), ..Default::default() }, |ctx| {
+            let map = Map::build(&ctx.debug_painter(), &sheet, 0, 0);
+            let area = Rect::from_min_size(Pos2::ZERO, vec2(800., 560.));
+            assert!(navigator_layout(area, &map, View { origin: area.center(), z: 0.5 }).is_none());
+
+            let zoom = 1.4;
+            let layout = navigator_layout(area, &map, View { origin: area.center(), z: zoom }).expect("navigator at zoom");
+            assert!((layout.outer.left() - NAVIGATOR_MARGIN).abs() < 0.01);
+            assert!((layout.outer.bottom() - (area.bottom() - NAVIGATOR_MARGIN)).abs() < 0.01);
+
+            let target = map.nodes[1].rect.center();
+            let pointer = layout.view.screen(target);
+            let pan = navigator_pan(layout, pointer, Vec2::ZERO, zoom);
+            let centered = View { origin: area.center() + pan, z: zoom }.world(area.center());
+            assert!((centered - target).length() < 0.01);
+        });
+    }
+
+    #[test]
+    fn wheel_sensitivity_scales_pan_and_shift_wheel_uses_the_horizontal_axis() {
+        assert_eq!(wheel_pan_delta(vec2(8., 12.), false, 1.5), vec2(12., 18.));
+        assert_eq!(wheel_pan_delta(vec2(0., 12.), true, 1.5), vec2(18., 0.));
+        assert_eq!(wheel_pan_delta(vec2(8., 12.), true, 1.5), vec2(12., 0.));
+        assert_eq!(wheel_pan_delta(vec2(8., 12.), false, 8.0), vec2(32., 48.));
     }
 
     #[test]

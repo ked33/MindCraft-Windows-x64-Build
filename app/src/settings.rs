@@ -157,6 +157,8 @@ pub struct AppSettings {
     pub open_in_new_tab: bool,
     pub hide_windows_title_bar: bool,
     pub wheel_behavior: WheelBehavior,
+    pub wheel_sensitivity: f32,
+    pub show_canvas_navigator: bool,
     pub show_quick_add: bool,
     pub edit_new_topic: bool,
     pub default_layout: usize,
@@ -182,6 +184,8 @@ impl Default for AppSettings {
             open_in_new_tab: true,
             hide_windows_title_bar: true,
             wheel_behavior: WheelBehavior::Pan,
+            wheel_sensitivity: 1.0,
+            show_canvas_navigator: true,
             show_quick_add: true,
             edit_new_topic: false,
             default_layout: 0,
@@ -232,6 +236,15 @@ impl AppSettings {
         }
         if let Some(v) = cfg["wheelBehavior"].as_str() {
             s.wheel_behavior = WheelBehavior::from_str(v);
+        }
+        if let Some(v) = cfg["wheelSensitivity"].as_f64() {
+            let sensitivity = v as f32;
+            if sensitivity.is_finite() && (0.25..=4.0).contains(&sensitivity) {
+                s.wheel_sensitivity = sensitivity;
+            }
+        }
+        if let Some(v) = cfg["showCanvasNavigator"].as_bool() {
+            s.show_canvas_navigator = v;
         }
         if let Some(v) = cfg["showQuickAdd"].as_bool() {
             s.show_quick_add = v;
@@ -289,6 +302,8 @@ impl AppSettings {
             "openInNewTab": self.open_in_new_tab,
             "hideWindowsTitleBar": self.hide_windows_title_bar,
             "wheelBehavior": self.wheel_behavior.as_str(),
+            "wheelSensitivity": self.wheel_sensitivity,
+            "showCanvasNavigator": self.show_canvas_navigator,
             "showQuickAdd": self.show_quick_add,
             "editNewTopic": self.edit_new_topic,
             "defaultLayout": self.default_layout,
@@ -647,6 +662,32 @@ impl SettingsModal {
                                                 dark,
                                             ) {
                                                 settings.wheel_behavior = v;
+                                                changed = true;
+                                            }
+                                            group_sep(ui, dark);
+                                            ui.allocate_ui_with_layout(vec2(ui.available_width(), 48.0), Layout::left_to_right(Align::Center), |ui| {
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                                    ui.label("滚轮灵敏度");
+                                                    ui.label(RichText::new("数值越高，每次滚轮移动距离越长").size(11.5).color(if dark { Color32::from_rgb(160, 168, 182) } else { Color32::from_rgb(118, 124, 136) }));
+                                                });
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    let value = ui.add(Slider::new(&mut settings.wheel_sensitivity, 0.25..=4.0).show_value(false).text("×"));
+                                                    if value.changed() {
+                                                        changed = true;
+                                                    }
+                                                    ui.label(RichText::new(format!("{:.2}×", settings.wheel_sensitivity)).size(12.0));
+                                                });
+                                            });
+                                            group_sep(ui, dark);
+                                            if row_toggle(
+                                                ui,
+                                                "显示画布导航预览",
+                                                Some("放大画布时在左下角显示全局预览，可拖动快速定位"),
+                                                &mut settings.show_canvas_navigator,
+                                                true,
+                                                dark,
+                                            ) {
                                                 changed = true;
                                             }
                                             group_sep(ui, dark);
@@ -1040,6 +1081,8 @@ mod tests {
         assert!(!migrated.show_previews);
         assert_eq!(migrated.theme, ThemeMode::System);
         assert_eq!(migrated.wheel_behavior, WheelBehavior::Pan);
+        assert!((migrated.wheel_sensitivity - 1.0).abs() < f32::EPSILON);
+        assert!(migrated.show_canvas_navigator);
         assert!(migrated.show_quick_add);
         assert!(migrated.hide_windows_title_bar);
         assert!(!migrated.edit_new_topic);
@@ -1056,6 +1099,8 @@ mod tests {
             open_in_new_tab: false,
             hide_windows_title_bar: false,
             wheel_behavior: WheelBehavior::Zoom,
+            wheel_sensitivity: 2.5,
+            show_canvas_navigator: false,
             show_quick_add: false,
             edit_new_topic: true,
             default_layout: 6,

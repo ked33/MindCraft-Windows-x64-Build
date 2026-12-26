@@ -47,6 +47,8 @@ impl Workspace {
         ed.date_format = library.settings.date_format;
         ed.default_task_days = library.settings.default_task_days;
         ed.canvas.wheel_zoom = library.settings.wheel_behavior == crate::settings::WheelBehavior::Zoom;
+        ed.canvas.wheel_sensitivity = library.settings.wheel_sensitivity;
+        ed.canvas.show_navigator = library.settings.show_canvas_navigator;
         ed.canvas.show_quick_add = library.settings.show_quick_add;
         Self {
             library,
@@ -90,6 +92,8 @@ impl Workspace {
             tab.date_format = s.date_format;
             tab.default_task_days = s.default_task_days;
             tab.canvas.wheel_zoom = s.wheel_behavior == crate::settings::WheelBehavior::Zoom;
+            tab.canvas.wheel_sensitivity = s.wheel_sensitivity;
+            tab.canvas.show_navigator = s.show_canvas_navigator;
             tab.canvas.show_quick_add = s.show_quick_add;
         }
     }
