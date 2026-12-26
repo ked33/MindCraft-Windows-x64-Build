@@ -78,3 +78,10 @@
 - PR #7 (`feat/m1-perf-and-export`) merged into `main` (`9a712fb`), tagged `v0.3.0` (`https://github.com/gnawlrak/MindCraft/releases/tag/v0.3.0`), asset `MindCraft-0.3.0-macos-arm64.dmg`.
 - Version bumped to `0.3.0` (build 5) in `app/Cargo.toml`, `app/Cargo.lock`, `app/packaging/Info.plist`, `CHANGELOG.md`, `README.md`, and `app/README.md`.
 - Local `main` synced with `origin/main` (**158 passed, 0 failed**), and `/Applications/MindCraft.app` updated in-place to `0.3.0` (build 5).
+
+## P0/P1 Windows memory optimization (latest)
+- `02d97be` adds `windows_graphics.rs`. Windows uses OpenGL first when `WGPU_BACKEND` is unset, respects an explicit backend override, and retries the original backend configuration once after a graphics startup failure.
+- `fonts.rs` now scans only SFNT directory and identity tables while building the catalog. Loaded faces are deduplicated by `(path, collection index)`, while the existing CJK, symbols, and Lucide fallbacks remain in the shared definitions.
+- GitHub Actions run `51914789384` passed all Windows tests, the Release build, artifact preparation, and upload for commit `02d97be82d8a30a80d6c2c0dafbf4c5d6ac7699c`.
+- Uploaded artifact `MindCraft-0.3.0-windows-x64-02d97be82d8a` contains `MindCraft.exe` with SHA-256 `c05a76fdcb842b16551cfbe65297196869cf036f987fbfbdc0a4c46875071c18`.
+- Local compilation was intentionally skipped per the task constraint. Runtime private-memory measurements with the new artifact remain to be collected.
