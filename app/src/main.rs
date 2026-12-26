@@ -25,6 +25,8 @@ mod shortcuts;
 mod structures;
 mod templates;
 mod window_chrome;
+#[cfg(windows)]
+mod windows_graphics;
 mod workspace;
 use eframe::egui;
 use std::path::PathBuf;
@@ -92,11 +94,15 @@ fn main() -> eframe::Result<()> {
     if shot.is_none() {
         macos_window::install_open_file_handler();
     }
-    eframe::run_native(APP_NAME,options,Box::new(move |cc| {
+    let create: eframe::AppCreator<'static> = Box::new(move |cc| {
         macos_window::register_repaint_ctx(&cc.egui_ctx);
         interface::style(&cc.egui_ctx);
         let mut app=workspace::Workspace::new(document, shot, library);
         if let Some(panel)=panel {app.open_panel(&panel);}
         Ok(Box::new(app))
-    }))
+    });
+    #[cfg(windows)]
+    return windows_graphics::run(options, create);
+    #[cfg(not(windows))]
+    eframe::run_native(APP_NAME, options, create)
 }

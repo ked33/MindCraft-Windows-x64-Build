@@ -91,38 +91,7 @@ pub(crate) fn font_definitions() -> FontDefinitions {
                 Arc::new(FontData::from_static(include_bytes!("../lucide.ttf"))),
             );
             f.families.insert(icons(), vec!["icons".into()]);
-            for path in [
-                "/System/Library/Fonts/Hiragino Sans GB.ttc",
-                "C:/Windows/Fonts/msyh.ttc",
-                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            ] {
-                if let Ok(bytes) = std::fs::read(path) {
-                    let mut face = FontData::from_owned(bytes);
-                    // Align Hiragino fallback ink with Latin digits in mixed egui rows.
-                    if path.ends_with("Hiragino Sans GB.ttc") {
-                        face.tweak.y_offset_factor = 0.24;
-                    }
-                    f.font_data.insert("cjk".into(), Arc::new(face));
-                    for n in [FontFamily::Proportional, FontFamily::Monospace] {
-                        f.families.get_mut(&n).unwrap().push("cjk".into());
-                    }
-                    break;
-                }
-            }
-            for path in [
-                "/System/Library/Fonts/Apple Symbols.ttf",
-                "/System/Library/Fonts/SFNS.ttf",
-                "C:/Windows/Fonts/seguisym.ttf",
-                "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
-            ] {
-                if let Ok(bytes) = std::fs::read(path) {
-                    f.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(bytes)));
-                    for n in [FontFamily::Proportional, FontFamily::Monospace] {
-                        f.families.get_mut(&n).unwrap().push("symbols".into());
-                    }
-                    break;
-                }
-            }
+            crate::fonts::install_fallbacks(&mut f);
             f
         })
         .clone()

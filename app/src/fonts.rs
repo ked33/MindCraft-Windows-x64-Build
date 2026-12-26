@@ -5,6 +5,8 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
 };
 
+mod metadata;
+
 pub fn generation(ctx: &egui::Context) -> u64 {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::new("mindcraft-font-gen")).unwrap_or(0))
 }
@@ -20,9 +22,17 @@ pub struct FontEntry {
 }
 
 #[derive(Default)]
+struct LoadedFont {
+    data: Arc<FontData>,
+    families: BTreeSet<String>,
+}
+
+#[derive(Default)]
 struct FontRegistry {
-    loaded: HashMap<String, Arc<FontData>>,
-    failed: BTreeSet<String>,
+    // A face is identified by its file and collection index. Its tweak is
+    // determined by the file below, independently of the selected family.
+    loaded: HashMap<(PathBuf, u32), LoadedFont>,
+    failed: BTreeSet<(PathBuf, u32)>,
 }
 
 fn registry() -> &'static Mutex<FontRegistry> {
@@ -104,6 +114,40 @@ fn is_non_text_font(stem: &str) -> bool {
 
 const MAX_FONT_BYTES: u64 = 128 * 1024 * 1024;
 
+pub(crate) fn install_fallbacks(defs: &mut egui::FontDefinitions) {
+    for path in [
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "C:/Windows/Fonts/msyh.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut face = FontData::from_owned(bytes);
+            if path.ends_with("Hiragino Sans GB.ttc") {
+                face.tweak.y_offset_factor = 0.24;
+            }
+            defs.font_data.insert("cjk".into(), Arc::new(face));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                defs.families.get_mut(&family).unwrap().push("cjk".into());
+            }
+            break;
+        }
+    }
+    for path in [
+        "/System/Library/Fonts/Apple Symbols.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "C:/Windows/Fonts/seguisym.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            defs.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(bytes)));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                defs.families.get_mut(&family).unwrap().push("symbols".into());
+            }
+            break;
+        }
+    }
+}
+
 // Parse the name table rather than exposing Windows filenames such as msyh.
 // ttf-parser is built without its optional std conversion helpers.
 fn family_names(face: &ttf_parser::Face<'_>) -> Option<(String, String)> {
@@ -131,20 +175,17 @@ fn other_fonts(index: &HashMap<String,PathBuf>, seen: &BTreeSet<String>) -> Vec<
     let mut paths:Vec<_> = index.values().collect();
     paths.sort();
     for path in paths {
-        if path.file_stem().and_then(|s|s.to_str()).is_some_and(is_non_text_font)
-            || !path.metadata().is_ok_and(|m|m.len()<=MAX_FONT_BYTES) {continue;}
-        let Ok(data) = std::fs::read(path) else {continue};
-        for index in 0..ttf_parser::fonts_in_collection(&data).unwrap_or(1) {
-            let Ok(face)=ttf_parser::Face::parse(&data,index) else {continue};
-            let Some((label,family))=family_names(&face) else {continue};
+        if path.file_stem().and_then(|s|s.to_str()).is_some_and(is_non_text_font) {continue;}
+        metadata::visit(path, |index, face| {
+            let Some((label,family))=family_names(face) else {return};
             let key = family.to_lowercase();
-            if seen.contains(&key) || is_non_text_font(&key) {continue;}
+            if seen.contains(&key) || is_non_text_font(&key) {return;}
             let cjk = ['中','国','漢','あ','한'].iter().any(|&c|face.glyph_index(c).is_some());
-            if !cjk && !['A','a','0','А','א','ا','अ','ก'].iter().any(|&c|face.glyph_index(c).is_some()) {continue;}
+            if !cjk && !['A','a','0','А','א','ا','अ','ก'].iter().any(|&c|face.glyph_index(c).is_some()) {return;}
             let rank = if face.is_regular() && !face.is_bold() {0} else if !face.is_italic() {1} else {2};
-            if families.get(&key).is_some_and(|(best,_)| *best <= rank) {continue;}
+            if families.get(&key).is_some_and(|(best,_)| *best <= rank) {return;}
             families.insert(key,(rank,FontEntry {label,family,path:path.clone(),index,cjk,group:"用户字体"}));
-        }
+        });
     }
     let mut entries: Vec<_> = families.into_values().map(|(_,entry)|entry).collect();
     entries.sort_by(|a,b| b.cjk.cmp(&a.cjk).then_with(||a.label.cmp(&b.label)));
@@ -302,6 +343,25 @@ fn load_font_data(path: &Path, index: u32) -> Option<Arc<FontData>> {
     ok.then_some(arc)
 }
 
+fn load_registered_font(reg: &mut FontRegistry, entry: &FontEntry) -> Option<Arc<FontData>> {
+    let key = (entry.path.clone(), entry.index);
+    if let Some(loaded) = reg.loaded.get_mut(&key) {
+        loaded.families.insert(entry.family.clone());
+        return Some(loaded.data.clone());
+    }
+    if reg.failed.contains(&key) {
+        return None;
+    }
+    let Some(data) = load_font_data(&entry.path, entry.index) else {
+        reg.failed.insert(key);
+        return None;
+    };
+    let mut families = BTreeSet::new();
+    families.insert(entry.family.clone());
+    reg.loaded.insert(key, LoadedFont { data: data.clone(), families });
+    Some(data)
+}
+
 fn rebuild_fonts(ctx: &egui::Context, reg: &FontRegistry) {
     let mut defs = crate::interface::font_definitions();
     let prop_defaults = defs
@@ -319,14 +379,16 @@ fn rebuild_fonts(ctx: &egui::Context, reg: &FontRegistry) {
         }
     }
 
-    for (family_name, data) in &reg.loaded {
-        let key = format!("custom:{family_name}");
-        defs.font_data.insert(key.clone(), data.clone());
-        let mut chain = Vec::with_capacity(prop_defaults.len() + 1);
-        chain.push(key);
-        chain.extend(prop_defaults.iter().cloned());
-        defs.families
-            .insert(FontFamily::Name(family_name.clone().into()), chain);
+    for loaded in reg.loaded.values() {
+        for family_name in &loaded.families {
+            let key = format!("custom:{family_name}");
+            defs.font_data.insert(key.clone(), loaded.data.clone());
+            let mut chain = Vec::with_capacity(prop_defaults.len() + 1);
+            chain.push(key);
+            chain.extend(prop_defaults.iter().cloned());
+            defs.families
+                .insert(FontFamily::Name(family_name.clone().into()), chain);
+        }
     }
 
     ctx.data_mut(|d| {
@@ -340,18 +402,7 @@ fn rebuild_fonts(ctx: &egui::Context, reg: &FontRegistry) {
 pub fn font_data_for_family(family: &str) -> Option<Arc<FontData>> {
     let entry = find_entry(family)?;
     let mut reg = registry().lock().unwrap();
-    if let Some(data) = reg.loaded.get(&entry.family) {
-        return Some(data.clone());
-    }
-    if reg.failed.contains(&entry.family) {
-        return None;
-    }
-    let Some(data) = load_font_data(&entry.path, entry.index) else {
-        reg.failed.insert(entry.family.clone());
-        return None;
-    };
-    reg.loaded.insert(entry.family.clone(), data.clone());
-    Some(data)
+    load_registered_font(&mut reg, entry)
 }
 
 pub fn ensure_family(ctx: &egui::Context, family: &str) -> Option<FontFamily> {
@@ -370,16 +421,7 @@ pub fn ensure_family(ctx: &egui::Context, family: &str) -> Option<FontFamily> {
                 return None;
             }
             let mut reg = registry().lock().unwrap();
-            if reg.failed.contains(&entry.family) {
-                return None;
-            }
-            if !reg.loaded.contains_key(&entry.family) {
-                let Some(data) = load_font_data(&entry.path, entry.index) else {
-                    reg.failed.insert(entry.family.clone());
-                    return None;
-                };
-                reg.loaded.insert(entry.family.clone(), data);
-            }
+            load_registered_font(&mut reg, entry)?;
             ctx.data_mut(|d| d.insert_temp(pending_id, true));
             rebuild_fonts(ctx, &reg);
             None
