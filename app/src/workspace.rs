@@ -11,6 +11,42 @@ pub(crate) enum OpenTarget {
     Background,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabAction {
+    Select,
+    Close,
+}
+
+fn document_tab(ui: &mut egui::Ui, pal: crate::interface::ChromePalette, label: &str, selected: bool) -> Option<TabAction> {
+    let fill = if selected { pal.bar_bg } else { egui::Color32::TRANSPARENT };
+    let stroke = if selected { egui::Stroke::new(1., pal.line) } else { egui::Stroke::NONE };
+    // Register the whole tab before its controls so the dot and padding accept middle clicks too.
+    let tab = ui.scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+        egui::Frame::NONE
+            .fill(fill)
+            .stroke(stroke)
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(8, 3))
+            .show(ui, |ui| {
+                if selected {
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(6., 6.), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3., pal.acc);
+                }
+                let title = ui.selectable_label(selected, egui::RichText::new(label).size(12.0));
+                let close = ui.small_button("×");
+                (title, close)
+            }).inner
+    });
+    let (title, close) = tab.inner;
+    if close.clicked() || close.middle_clicked() || title.middle_clicked() || tab.response.middle_clicked() {
+        Some(TabAction::Close)
+    } else if title.clicked() || tab.response.clicked() {
+        Some(TabAction::Select)
+    } else {
+        None
+    }
+}
+
 pub struct Workspace {
     library: Library,
     tabs: Vec<Editor>,
@@ -112,19 +148,28 @@ impl Workspace {
     fn close_active_tab(&mut self, ctx: &egui::Context) {
         if self.home {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if self.tabs.len() > 1 {
-            if self.tabs[self.active].confirm() {
-                self.tabs.remove(self.active);
-                if self.active >= self.tabs.len() {
-                    self.active = self.tabs.len() - 1;
-                }
-            }
-        } else if self.editor().confirm() {
+        } else {
+            self.close_tab(self.active);
+        }
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if !self.tabs[index].confirm() {
+            return;
+        }
+        if self.tabs.len() == 1 {
             // A closed map must not be reused by the same-path tab lookup.
             self.tabs[0] = Editor::new(None, None);
             self.last = None;
             self.home = true;
             self.resume = false;
+        } else {
+            self.tabs.remove(index);
+            if index < self.active {
+                self.active -= 1;
+            } else {
+                self.active = self.active.min(self.tabs.len() - 1);
+            }
         }
     }
 
@@ -417,16 +462,14 @@ impl App for Workspace {
                 ctx.data_mut(|d| d.insert_temp(egui::Id::new("recent-paths"),self.library.recent_paths()));
             }
             let show_tabs = self.tabs.len() > 1 && !self.editor().focus && !self.editor().pitch.active;
-            let mut switch_to = None;
-            let mut close_idx = None;
+            let mut tab_action = None;
             let mut add_new = false;
-            let tabs_snapshot: Vec<(String, bool)> = self.tabs.iter().map(|t| {
+            let tabs_snapshot: Vec<String> = self.tabs.iter().map(|t| {
                 let name = t.path.as_ref()
                     .and_then(|p| p.file_stem())
                     .and_then(|s| s.to_str())
-                    .unwrap_or("未命名导图")
-                    .to_owned();
-                (name, t.dirty)
+                    .unwrap_or("未命名导图");
+                if t.dirty { format!("● {name}") } else { name.to_owned() }
             }).collect();
             let active_idx = self.active;
             let pal = crate::interface::ChromePalette::new(dark);
@@ -443,34 +486,10 @@ impl App for Workspace {
                         let bar = ui.max_rect();
                         ui.painter().hline(0.0..=ctx.screen_rect().width(), bar.bottom() - 0.5, egui::Stroke::new(1.0_f32, pal.line));
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            for (i, (name, dirty)) in tabs_snapshot.iter().enumerate() {
-                                let selected = i == active_idx;
-                                let label = if *dirty { format!("● {name}") } else { name.clone() };
-                                let fill = if selected { pal.bar_bg } else { egui::Color32::TRANSPARENT };
-                                let stroke = if selected {
-                                    egui::Stroke::new(1.0_f32, pal.line)
-                                } else {
-                                    egui::Stroke::NONE
-                                };
-                                egui::Frame::NONE
-                                    .fill(fill)
-                                    .stroke(stroke)
-                                    .corner_radius(6.0)
-                                    .inner_margin(egui::Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            if selected {
-                                                let (dot, _) = ui.allocate_exact_size(egui::vec2(6.0, 6.0), egui::Sense::hover());
-                                                ui.painter().circle_filled(dot.center(), 3.0, pal.acc);
-                                            }
-                                            if ui.selectable_label(selected, egui::RichText::new(label).size(12.0)).clicked() {
-                                                switch_to = Some(i);
-                                            }
-                                            if tabs_snapshot.len() > 1 && ui.small_button("×").clicked() {
-                                                close_idx = Some(i);
-                                            }
-                                        });
-                                    });
+                            for (i, label) in tabs_snapshot.iter().enumerate() {
+                                if let Some(action) = document_tab(ui, pal, label, i == active_idx) {
+                                    tab_action = Some((i, action));
+                                }
                             }
                             if ui.small_button("+").on_hover_text(keys.tip(Shortcut::NewTab,"新建标签页")).clicked() {
                                 add_new = true;
@@ -478,11 +497,10 @@ impl App for Workspace {
                         });
                     });
             });
-            if let Some(i) = switch_to { self.active = i; }
-            if let Some(i) = close_idx {
-                if self.tabs[i].confirm() {
-                    self.tabs.remove(i);
-                    if self.active >= self.tabs.len() { self.active = self.tabs.len() - 1; }
+            if let Some((index, action)) = tab_action {
+                match action {
+                    TabAction::Select => self.active = index,
+                    TabAction::Close => self.close_tab(index),
                 }
             }
             if add_new { self.new_tab(None); }
@@ -578,6 +596,60 @@ mod tests {
         assert_eq!((ws.tabs.len(),ws.active),(3,2));
         assert!(ws.editor().message.starts_with("打开失败"));
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn middle_click_closes_the_target_document_and_preserves_other_active_tabs() {
+        use egui::{Event, PointerButton, Shape};
+        let ctx = egui::Context::default();
+        let mut ws = Workspace::new(None, None, Library::default());
+        for _ in 0..3 { ws.new_tab(None); }
+        for (tab, name) in ws.tabs.iter_mut().zip(["Alpha", "Beta", "Gamma", "Delta"]) {
+            tab.path = Some(PathBuf::from(name));
+        }
+        let frame = |ws: &Workspace, events| {
+            let mut action = None;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 500.))),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("doc-tabs").exact_height(30.).show(ctx, |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let pal = crate::interface::ChromePalette::new(false);
+                        for (i, tab) in ws.tabs.iter().enumerate() {
+                            let label = tab.path.as_ref().unwrap().to_str().unwrap();
+                            if let Some(a) = document_tab(ui, pal, label, ws.active == i) {
+                                action = Some((i, a));
+                            }
+                        }
+                    });
+                });
+            });
+            (output, action)
+        };
+        let click = |ws: &Workspace, label: &str, button| {
+            let (output, _) = frame(ws, vec![]);
+            let pos = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).expect("visible tab title");
+            let event = |pressed| vec![Event::PointerMoved(pos), Event::PointerButton {
+                pos, button, pressed, modifiers: egui::Modifiers::NONE,
+            }];
+            assert_eq!(frame(ws, event(true)).1, None);
+            frame(ws, event(false)).1
+        };
+        assert_eq!(click(&ws, "Beta", PointerButton::Primary), Some((1, TabAction::Select)));
+        ws.active = 1;
+        for (label, index, active) in [("Alpha", 0, "Beta"), ("Delta", 2, "Beta"), ("Beta", 0, "Gamma")] {
+            assert_eq!(click(&ws, label, PointerButton::Middle), Some((index, TabAction::Close)));
+            ws.close_tab(index);
+            assert_eq!(ws.editor().path.as_deref(), Some(std::path::Path::new(active)));
+        }
+        assert_eq!(ws.tabs.len(), 1);
+        assert!(!ws.home);
     }
 
     #[test]

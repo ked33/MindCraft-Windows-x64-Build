@@ -44,6 +44,12 @@ impl ThemeMode {
     }
 }
 
+pub(crate) const WHEEL_SENSITIVITY: std::ops::RangeInclusive<f32> = 1.0..=20.0;
+
+pub(crate) fn clamp_wheel_sensitivity(value: f32) -> f32 {
+    value.clamp(*WHEEL_SENSITIVITY.start(), *WHEEL_SENSITIVITY.end())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WheelBehavior {
     #[default]
@@ -238,10 +244,7 @@ impl AppSettings {
             s.wheel_behavior = WheelBehavior::from_str(v);
         }
         if let Some(v) = cfg["wheelSensitivity"].as_f64() {
-            let sensitivity = v as f32;
-            if sensitivity.is_finite() && (0.25..=4.0).contains(&sensitivity) {
-                s.wheel_sensitivity = sensitivity;
-            }
+            s.wheel_sensitivity = clamp_wheel_sensitivity(v as f32);
         }
         if let Some(v) = cfg["showCanvasNavigator"].as_bool() {
             s.show_canvas_navigator = v;
@@ -367,6 +370,13 @@ pub struct SettingsModal {
 }
 
 impl SettingsModal {
+    fn close(&mut self, ctx: &Context) {
+        self.open = false;
+        self.shortcuts.cancel();
+        ctx.memory_mut(|m| m.close_popup());
+        ctx.request_repaint();
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -383,36 +393,14 @@ impl SettingsModal {
         } else if settings.shortcuts.take(ctx, Command::Close)
             || settings.shortcuts.take(ctx, Command::Settings)
             || (!ctx.memory(|m|m.any_popup_open()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))) {
-            self.open = false;
-            self.shortcuts.cancel();
+            self.close(ctx);
             return false;
         }
         let dark = resolve_dark(settings.theme, ctx);
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 48.0).clamp(540.0, 700.0);
         let modal_h = (screen.height() - 48.0).clamp(420.0, 520.0);
-        let modal_rect = Rect::from_center_size(screen.center(), vec2(modal_w, modal_h));
         let mut close_clicked = false;
-
-        Area::new(Id::new("settings-backdrop"))
-            .order(Order::Foreground)
-            .fixed_pos(screen.min)
-            .movable(false)
-            .show(ctx, |ui| {
-                let (_, res) = ui.allocate_exact_size(screen.size(), Sense::click());
-                ui.painter().rect_filled(
-                    screen,
-                    0.0,
-                    Color32::from_black_alpha(if dark { 115 } else { 42 }),
-                );
-                if res.clicked() && !ctx.memory(|m| m.any_popup_open()) {
-                    if let Some(pos) = res.interact_pointer_pos() {
-                        if !modal_rect.contains(pos) {
-                            close_clicked = true;
-                        }
-                    }
-                }
-            });
 
         let card_bg = if dark { Color32::from_rgb(35, 38, 46) } else { Color32::WHITE };
         let rail_bg = if dark { Color32::from_rgb(30, 32, 39) } else { Color32::from_rgb(246, 246, 248) };
@@ -423,10 +411,10 @@ impl SettingsModal {
         let acc = if dark { Color32::from_rgb(235, 94, 102) } else { Color32::from_rgb(217, 70, 78) };
         let tint = if dark { Color32::from_rgb(66, 36, 40) } else { Color32::from_rgb(252, 236, 237) };
 
-        Area::new(Id::new("settings-floating-modal"))
-            .order(Order::Foreground)
-            .fixed_pos(modal_rect.min)
-            .movable(false)
+        // A separate foreground Area can bring the backdrop above the card on the next open.
+        let response = egui::Modal::new(Id::new("settings-floating-modal"))
+            .backdrop_color(Color32::from_black_alpha(if dark { 115 } else { 42 }))
+            .frame(Frame::NONE)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(card_bg)
@@ -439,6 +427,7 @@ impl SettingsModal {
                         color: Color32::from_black_alpha(if dark { 140 } else { 48 }),
                     })
                     .show(ui, |ui| {
+                        let modal_rect = Rect::from_min_size(ui.max_rect().min, vec2(modal_w, modal_h));
                         ui.set_min_size(modal_rect.size());
                         ui.set_max_size(modal_rect.size());
 
@@ -483,7 +472,7 @@ impl SettingsModal {
 
                             ui.add_space(6.0);
                             for (idx, tab) in SettingsTab::ALL.into_iter().enumerate() {
-                                let (r, _) = ui.allocate_exact_size(vec2(rail_w - 20.0, 32.0), Sense::click());
+                                let (r, _) = ui.allocate_exact_size(vec2(rail_w - 20.0, 32.0), Sense::hover());
                                 let r = r.translate(vec2(10.0, 0.0));
                                 let res = ui.interact(r, ui.id().with(("settings-tab", idx)), Sense::click())
                                     .on_hover_cursor(CursorIcon::PointingHand);
@@ -668,22 +657,21 @@ impl SettingsModal {
                                             ui.allocate_ui_with_layout(vec2(ui.available_width(), 48.0), Layout::left_to_right(Align::Center), |ui| {
                                                 ui.vertical(|ui| {
                                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                                    ui.label("滚轮灵敏度");
-                                                    ui.label(RichText::new("数值越高，每次滚轮移动距离越长").size(11.5).color(if dark { Color32::from_rgb(160, 168, 182) } else { Color32::from_rgb(118, 124, 136) }));
+                                                    ui.label(RichText::new("滚轮灵敏度").size(13.5).color(ink));
+                                                    ui.label(RichText::new("1–20×，含 Shift + 滚轮横向滚动").size(11.5).color(muted));
                                                 });
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    let value = ui.add(Slider::new(&mut settings.wheel_sensitivity, 0.25..=4.0).show_value(false).text("×"));
-                                                    if value.changed() {
-                                                        changed = true;
-                                                    }
-                                                    ui.label(RichText::new(format!("{:.2}×", settings.wheel_sensitivity)).size(12.0));
+                                                    changed |= ui.add(
+                                                        Slider::new(&mut settings.wheel_sensitivity, WHEEL_SENSITIVITY)
+                                                            .max_decimals(2).suffix("×")
+                                                    ).changed();
                                                 });
                                             });
                                             group_sep(ui, dark);
                                             if row_toggle(
                                                 ui,
                                                 "显示画布导航预览",
-                                                Some("放大画布时在左下角显示全局预览，可拖动快速定位"),
+                                                Some("在画布左下角常显全局预览，可点击或拖动定位"),
                                                 &mut settings.show_canvas_navigator,
                                                 true,
                                                 dark,
@@ -864,9 +852,8 @@ impl SettingsModal {
                     });
             });
 
-        if close_clicked {
-            self.shortcuts.cancel();
-            self.open = false;
+        if close_clicked || (!response.any_popup_open && response.backdrop_response.clicked()) {
+            self.close(ctx);
         }
         changed
     }
@@ -1115,6 +1102,12 @@ mod tests {
         };
         let wrapped = json!({ "settings": custom.to_json() });
         assert_eq!(AppSettings::from_json(&wrapped), custom);
+        for (saved, expected) in [(0.25, 1.), (1., 1.), (9.5, 9.5), (20., 20.), (21., 20.)] {
+            let value = json!({"settings": {"wheelSensitivity": saved}});
+            let loaded = AppSettings::from_json(&value);
+            assert_eq!(loaded.wheel_sensitivity, expected);
+            assert_eq!(loaded.to_json()["wheelSensitivity"], json!(expected));
+        }
     }
 
     #[test]
@@ -1123,6 +1116,76 @@ mod tests {
         assert_eq!(DateFormat::Iso.format_date(d), "2026-11-05");
         assert_eq!(DateFormat::Slash.format_date(d), "2026/11/05");
         assert_eq!(DateFormat::Chinese.format_date(d), "11月05日");
+    }
+
+    #[test]
+    fn settings_remain_interactive_after_backdrop_and_close_button_dismissals() {
+        let ctx = Context::default();
+        crate::interface::style(&ctx);
+        let mut modal = SettingsModal::default();
+        let mut settings = AppSettings::default();
+        let open_pos = pos2(60., 30.);
+        let outside = pos2(60., 340.);
+        let frame = |modal: &mut SettingsModal, settings: &mut AppSettings, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 768.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let button = |pos| Rect::from_center_size(pos, vec2(80., 28.));
+                    if ui.put(button(open_pos), Button::new("设置")).clicked() {
+                        modal.open = true;
+                    }
+                    assert!(!ui.put(button(outside), Button::new("背景")).clicked(), "click leaked through backdrop");
+                });
+                modal.show(ctx, settings, false, None);
+            })
+        };
+        let click = |modal: &mut SettingsModal, settings: &mut AppSettings, pos| {
+            for pressed in [true, false] {
+                frame(modal, settings, vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+                ]);
+            }
+        };
+        for round in 0..3 {
+            // Let the closed layer leave egui's hit test before pressing the launcher again.
+            frame(&mut modal, &mut settings, vec![]);
+            frame(&mut modal, &mut settings, vec![]);
+            click(&mut modal, &mut settings, open_pos);
+            assert!(modal.open, "opening settings on round {round}");
+            frame(&mut modal, &mut settings, vec![]);
+            let output = frame(&mut modal, &mut settings, vec![]);
+            if round == 0 {
+                click(&mut modal, &mut settings, outside);
+            } else {
+                let target = if round == 1 { SettingsTab::Editor } else { SettingsTab::General };
+                let tab = output.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == target.label() => Some(t.pos + t.galley.size() * 0.5),
+                    _ => None,
+                }).expect("inactive tab in settings rail");
+                click(&mut modal, &mut settings, tab);
+                assert_eq!(modal.tab, target);
+                let output = frame(&mut modal, &mut settings, vec![]);
+                if round == 1 {
+                    let switch = output.shapes.iter().find_map(|s| match &s.shape {
+                        Shape::Rect(r) if (r.rect.size() - vec2(38., 22.)).length() < 0.1 => Some(r.rect.center()),
+                        _ => None,
+                    }).expect("navigator switch");
+                    click(&mut modal, &mut settings, switch);
+                    assert!(!settings.show_canvas_navigator);
+                }
+                let close = output.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Circle(c) if c.radius == 6. => Some(c.center),
+                    _ => None,
+                }).expect("close button");
+                click(&mut modal, &mut settings, close);
+            }
+            assert!(!modal.open, "closing settings on round {round}");
+        }
     }
 
     #[test]

@@ -5,11 +5,11 @@
 2. In **Home mode** (`self.home == true`): `Library::show` renders the full-height sidebar (`228pt`) and top action bar (`52pt`) + card grid, returning `Option<Choice>` to `Workspace::dispatch`.
 3. In **Editor mode** (`self.home == false`): `Editor::update_workspace` renders in strict top-down/outer-in order when `!self.focus`:
    - `TopBottomPanel::top("editor-toolbar")` (`44pt`, `84pt` macOS traffic-light inset, 3-zone layout: Left Home/Title/Undo `\u{e2a0}`/Redo `\u{e29f}`/Search, Center map editing tools `联系线/概要/外框/专区/标签/任务/插入`, Right Export/Markers/Format/Settings).
-   - Optional `TopBottomPanel::top("doc-tabs")` (`30pt`) rendered below the 44pt toolbar when `self.tabs.len() > 1`.
+   - Optional `TopBottomPanel::top("doc-tabs")` (`30pt`) rendered below the 44pt toolbar when `self.tabs.len() > 1`. Middle-click and × both call `Workspace::close_tab` for the targeted document, with the same unsaved-change confirmation as the close shortcut. Closing a background tab preserves the active document.
    - `TopBottomPanel::bottom("editor-statusbar")` (`30pt`, left sheet tabs + `+`, right topic counter, zoom controls, and view toggles `导图/大纲/甘特图/专注模式/演说预览`).
    - `SidePanel::left` (`280pt` Search/Task) & `SidePanel::right` (`276pt` Format/Markers/Notes/Slide).
    - `CentralPanel` (`gantt::show`, `outliner::show`, or `show_zone_map`).
-4. `SettingsModal::show` renders in `Order::Foreground` above either Home or Editor.
+4. `SettingsModal::show` uses one `egui::Modal` for the settings card and its backdrop above Home or Editor. Both share one foreground layer so clicking the backdrop cannot raise it above the card on the next open. With a dropdown open, an outside click dismisses the dropdown first.
 
 ## Shortcuts and document palettes
 
@@ -23,8 +23,8 @@
 - Windows starts with native decorations hidden by default. The General settings switch persists `hideWindowsTitleBar` and applies it immediately. `window_chrome.rs` places window controls inside the existing toolbars. `Workspace` checks every unsaved tab before closing and clears only matching recovery snapshots after confirmation.
 - A primary click on a canvas topic emits `ShowTopicFormat`. A primary click on empty canvas or an unmodified Esc on the idle map clears the topic selection and range anchor, closes Format and removes the automatic pan adjustment. Inline edits and popups handle Esc first. With no selection, arrow navigation starts at the visible root. Dragging or selecting from the outliner does not open the inspector.
 - `canvas_views.rs` stores the active sheet, inspector tab and per-sheet pan/zoom under the local `canvas-views/` directory. The writer coalesces updates at 125 ms intervals, syncs a temporary file and replaces the previous file. A forced exit can lose the last pending update. Untitled documents gain a persistent view when first saved or snapshotted. Screenshot runs and branch-only views bypass recording.
-- `Canvas` shows a bottom-left navigator when enabled in `AppSettings` and the map is zoomed beyond 101%. Clicking outside its viewport frame centers the canvas on that point. Dragging inside the frame preserves the grab offset. The vector overview reuses cached node rectangles and the canvas selection set without loading image textures. Maps above 1,200 nodes omit navigator connector lines.
-- The Editor settings tab persists `showCanvasNavigator` and `wheelSensitivity`. Sensitivity defaults to `1.0`, scales wheel panning and wheel zoom, and maps Shift-wheel input to horizontal panning.
+- `Canvas` shows a bottom-left navigator at every zoom level when enabled in `AppSettings`. A dedicated painter uses 50% opacity until the pointer enters the navigator. The marker legend uses `Canvas::navigator_rect` to avoid covering the preview. Clicking outside its viewport frame centers the canvas on that point. Dragging inside the frame preserves the grab offset. The vector overview reuses cached node rectangles and the canvas selection set without loading image textures. Maps above 1,200 nodes omit navigator connector lines.
+- The Editor settings tab persists `showCanvasNavigator` and `wheelSensitivity`. Sensitivity defaults to 1× and is clamped to 1×–20× when loading settings and applying wheel input. It scales wheel panning and zoom, including horizontal panning with Shift-wheel.
 
 ## Brand Color System
 - Unified Coral Red brand accent across `ChromePalette`, `LibraryPalette`, `SettingsModal`, `canvas::FOCUS`, `zones`, `gantt`, `topic_inspector`, and `map_inspector`:

@@ -1409,11 +1409,22 @@ impl Editor {
         use crate::editor::marker_sidebar::{legend_entries, paint_document_marker};
         let items = legend_entries(self.sheet());
         if items.is_empty() { return; }
+        let mut anchor = canvas.left_bottom() + vec2(14., -14.);
+        let mut height = (canvas.height() * 0.3).min(230.);
+        if let Some(nav) = self.canvas.navigator_rect(canvas) {
+            let room_above = nav.top() - canvas.top() - 72.;
+            if room_above >= 32. {
+                anchor.y = nav.top() - 10.;
+                height = height.min(room_above);
+            } else {
+                anchor.x = nav.right() + 10.;
+            }
+        }
         Area::new(Id::new("map-marker-legend")).movable(false).pivot(Align2::LEFT_BOTTOM)
-            .fixed_pos(canvas.left_bottom() + vec2(14., -14.)).show(ctx, |ui| {
+            .fixed_pos(anchor).show(ctx, |ui| {
                 Frame::popup(ui.style()).show(ui, |ui| {
                     ui.strong("图例");
-                    ScrollArea::vertical().max_height((canvas.height() * 0.3).min(230.)).show(ui, |ui| {
+                    ScrollArea::vertical().max_height(height).show(ui, |ui| {
                         for (id, name) in items {
                             ui.horizontal(|ui| {
                                 let (r, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
