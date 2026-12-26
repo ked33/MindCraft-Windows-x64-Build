@@ -996,9 +996,7 @@ fn navigator_layout(area: Rect, map: &Map, view: View) -> Option<NavigatorLayout
         return None;
     }
     let bounds = bounds.expand(18.);
-    let needs_navigator = view.z > NAVIGATOR_ZOOM_THRESHOLD
-        || view.rect(bounds).width() > area.width() * 0.98
-        || view.rect(bounds).height() > area.height() * 0.98;
+    let needs_navigator = view.z > NAVIGATOR_ZOOM_THRESHOLD;
     if !needs_navigator {
         return None;
     }
