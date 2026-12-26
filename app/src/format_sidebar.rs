@@ -97,7 +97,11 @@ impl Editor {
                 ui.spacing_mut().item_spacing = egui::vec2(8., 12.);
                 ui.set_width(ui.available_width().min(228.));
                 if self.inspector_tab == 1 {
-                    self.topic_inspector(ui);
+                    if self.selected.is_empty() {
+                        ui.label("请选择要设置样式的主题");
+                    } else {
+                        self.topic_inspector(ui);
+                    }
                 } else {
                     self.map_style_controls(ui);
                 }

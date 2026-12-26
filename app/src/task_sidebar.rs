@@ -174,6 +174,10 @@ impl Editor {
         }
     }
     pub(crate) fn task_sidebar(&mut self, ui: &mut Ui) {
+        if self.selected.is_empty() {
+            ui.label("请选择要设置任务的主题");
+            return;
+        }
         let title = text(self.node(), "title").to_owned();
         ui.label(RichText::new(title).strong().size(16.));
         ui.add_space(8.);

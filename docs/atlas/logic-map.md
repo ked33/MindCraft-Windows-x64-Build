@@ -21,7 +21,7 @@
 - The document menu shows the first 20 non-removed library paths. `Workspace::open_recent` validates the document before replacing the current editor or appending a foreground or background tab.
 
 - Windows starts with native decorations hidden by default. The General settings switch persists `hideWindowsTitleBar` and applies it immediately. `window_chrome.rs` places window controls inside the existing toolbars. `Workspace` checks every unsaved tab before closing and clears only matching recovery snapshots after confirmation.
-- A primary click on a canvas topic emits `ShowTopicFormat`. Background clicks keep the inspector open on the canvas tab. Dragging or selecting from the outliner does not open the inspector.
+- A primary click on a canvas topic emits `ShowTopicFormat`. A primary click on empty canvas or an unmodified Esc on the idle map clears the topic selection and range anchor, closes Format and removes the automatic pan adjustment. Inline edits and popups handle Esc first. With no selection, arrow navigation starts at the visible root. Dragging or selecting from the outliner does not open the inspector.
 - `canvas_views.rs` stores the active sheet, inspector tab and per-sheet pan/zoom under the local `canvas-views/` directory. The writer coalesces updates at 125 ms intervals, syncs a temporary file and replaces the previous file. A forced exit can lose the last pending update. Untitled documents gain a persistent view when first saved or snapshotted. Screenshot runs and branch-only views bypass recording.
 
 ## Brand Color System

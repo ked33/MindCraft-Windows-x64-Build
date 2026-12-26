@@ -42,6 +42,7 @@ pub struct Canvas {
     pub(crate) inspector_widths: HashMap<String, f32>,
     pub zoom: f32,
     pub pan: Vec2,
+    inspector_pan: f32,
     pub layout: usize,
     pub palette: usize,
     pub center_on: Option<String>,
@@ -72,7 +73,7 @@ pub struct Canvas {
 
 impl Default for Canvas {
     fn default() -> Self {
-        Self { views: Default::default(), inspector_sample:None, inspector_widths:HashMap::new(), zoom: 1., pan: Vec2::ZERO, layout: 0, palette: 0, center_on:None, keyboard_reveal: None, sheet: None,
+        Self { views: Default::default(), inspector_sample:None, inspector_widths:HashMap::new(), zoom: 1., pan: Vec2::ZERO, inspector_pan: 0., layout: 0, palette: 0, center_on:None, keyboard_reveal: None, sheet: None,
             pending_fit: true, drag: None, summary_grab:None, marquee: None, selected_rel: None, rel_grab: None, panning: false, drag_cancelled:false, menu: (None, Pos2::ZERO), editing: None,
             title_composing: false, save_after_edit: None, typed_replacement: false, measure_ctx: None, images: Default::default(), highlight_ids: None,
             wheel_zoom: false, show_quick_add: true, layout_cache: None, #[cfg(test)] layout_builds: 0 }
@@ -1041,8 +1042,30 @@ impl Canvas {
         }
     }
 
+    pub(crate) fn offset_for_inspector(&mut self, dx: f32) {
+        self.inspector_pan = dx;
+        self.pan.x += dx;
+    }
+
+    pub(crate) fn restore_inspector_pan(&mut self) {
+        // Undo only the automatic shift, preserving any manual pan since the click.
+        self.pan.x -= std::mem::take(&mut self.inspector_pan);
+    }
+
     pub fn fit(&mut self) {self.pending_fit = true;}
-    pub fn cancel_drag(&mut self) {if self.summary_grab.take().is_some() || self.drag.take().is_some() || self.marquee.take().is_some() {self.panning=false;self.drag_cancelled=true;}}
+    pub fn cancel_drag(&mut self) -> bool {
+        if self.summary_grab.is_none() && self.drag.is_none() && self.marquee.is_none()
+            && self.rel_grab.is_none() && !self.panning {
+            return false;
+        }
+        self.summary_grab = None;
+        self.drag = None;
+        self.marquee = None;
+        self.rel_grab = None;
+        self.panning = false;
+        self.drag_cancelled = true;
+        true
+    }
 
     fn cached_map_for(&self, sheet: &Value) -> Option<&Map> {
         let cached = self.layout_cache.as_ref()?;
@@ -1133,6 +1156,7 @@ impl Canvas {
         let key = sheet["id"].as_str().unwrap_or(map.nodes[0].id());
         let opening = self.images.begin(ui.ctx(), doc) || self.sheet.as_deref() != Some(key);
         if opening {
+            self.inspector_pan = 0.;
             self.sheet = Some(key.to_owned());
             self.drag = None;
             self.summary_grab = None;
@@ -1159,6 +1183,7 @@ impl Canvas {
             };
             let room = area.size() - padding;
             self.zoom = (room.x/bounds.width().max(1.)).min(room.y/bounds.height().max(1.)).clamp(MIN_ZOOM, max_zoom);
+            self.inspector_pan = 0.;
             self.pan = -bounds.center().to_vec2()*self.zoom;
             if opening && map.classic && self.layout==0 && self.zoom==1. {
                 // The opening two-sided view places the root in the visible page, clear of the scroll rails.
@@ -1185,7 +1210,10 @@ impl Canvas {
                 } else { self.pan += scroll; }
             }
         }
-        if let Some(n)=self.center_on.take().and_then(|id|map.index_of(&id).map(|i|&map.nodes[i])){self.pan=-n.rect.center().to_vec2()*self.zoom;}
+        if let Some(n) = self.center_on.take().and_then(|id| map.index_of(&id).map(|i| &map.nodes[i])) {
+            self.inspector_pan = 0.;
+            self.pan = -n.rect.center().to_vec2() * self.zoom;
+        }
         self.reveal_keyboard_selection(map, selected, area, p.clip_rect());
         let mut view = View {origin: area.center()+self.pan, z:self.zoom};
         let middle = egui::PointerButton::Middle;

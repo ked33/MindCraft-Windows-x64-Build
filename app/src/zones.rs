@@ -327,6 +327,10 @@ impl Editor {
 
     /// Replaces the normal map renderer call; the canvas still owns all topic interaction.
     pub(crate) fn show_zone_map(&mut self, ui: &mut Ui) {
+        // Toolbar and shortcut toggles can also close the inspector before layout.
+        if self.panel == super::Panel::None {
+            self.canvas.restore_inspector_pan();
+        }
         let area = ui.available_rect_before_wrap();
         let scoped = self.scoped_sheet();
         let sheet = scoped.as_ref().unwrap_or(&self.doc.sheets[self.index]);
@@ -354,7 +358,7 @@ impl Editor {
                 let width = crate::interface::INSPECTOR_WIDTH;
                 if let Some(pt) = ui.input(|i| i.pointer.interact_pos()) {
                     let shift = (area.right() - width - 32. - pt.x).min(0.);
-                    self.canvas.pan.x += width * 0.5 + shift;
+                    self.canvas.offset_for_inspector(width * 0.5 + shift);
                 }
             }
             for a in actions {
@@ -529,6 +533,7 @@ mod tests {
             events,
             ..Default::default()
         }, |ctx| {
+            editor.keys(ctx);
             egui::CentralPanel::default().show(ctx, |ui| {
                 area = ui.available_rect_before_wrap();
                 editor.show_zone_map(ui);
@@ -538,7 +543,7 @@ mod tests {
     }
 
     #[test]
-    fn topic_click_opens_format_and_background_keeps_it_open() {
+    fn topic_click_opens_format_and_background_or_escape_clears_it_without_drift() {
         use super::super::Panel;
         let ctx = egui::Context::default();
         let mut editor = Editor::new(None, None);
@@ -556,13 +561,37 @@ mod tests {
         };
         editor.pick(editor.selected.clone());
         assert!(editor.panel == Panel::None);
+        let id = editor.selected.clone();
+        let pan = editor.canvas.pan;
+        let background = area.left_top() + vec2(25., 25.);
+        for escape in [false, true, false] {
+            click(&mut editor, pt);
+            assert_eq!(editor.selected, id);
+            assert_eq!(editor.selection, [id.clone()]);
+            assert!(editor.panel == Panel::Format);
+            assert_eq!(editor.inspector_tab, 1);
+            assert_eq!(editor.canvas.views.format_tab(), Some(1));
+            assert_ne!(editor.canvas.pan, pan);
+            if escape {
+                map_frame(&ctx, &mut editor, vec![egui::Event::Key {
+                    key: egui::Key::Escape, physical_key: None, pressed: true,
+                    repeat: false, modifiers: egui::Modifiers::NONE,
+                }]);
+            } else {
+                click(&mut editor, background);
+            }
+            assert!(editor.selected.is_empty() && editor.selection.is_empty());
+            assert!(editor.panel == Panel::None);
+            assert_eq!(editor.inspector_tab, 0);
+            assert_eq!(editor.canvas.views.format_tab(), None);
+            assert!((editor.canvas.pan - pan).length() < 0.01);
+        }
         click(&mut editor, pt);
-        assert!(editor.panel == Panel::Format);
-        assert_eq!(editor.inspector_tab, 1);
-        click(&mut editor, area.left_top() + vec2(25., 25.));
-        assert!(editor.panel == Panel::Format);
-        assert_eq!(editor.inspector_tab, 0);
-        assert!(!editor.dirty);
+        let delta = vec2(11., -17.);
+        editor.canvas.pan += delta;
+        click(&mut editor, background);
+        assert!((editor.canvas.pan - pan - delta).length() < 0.01);
+        assert!(!editor.dirty && !editor.history_available(true));
     }
 
     #[test]

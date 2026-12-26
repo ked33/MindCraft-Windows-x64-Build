@@ -732,7 +732,8 @@ impl Editor {
         let p = ChromePalette::new(self.dark_mode);
         let width = ctx.screen_rect().width();
         let native_inset = if cfg!(target_os = "macos") { 84.0 } else { 0.0 };
-        let range = !self.selection.is_empty() && !self.selection.iter().any(|id| id == text(&self.sheet()["rootTopic"], "id"));
+        let has_topic = !self.selected.is_empty();
+        let range = has_topic && !self.selection.iter().any(|id| id == text(&self.sheet()["rootTopic"], "id"));
         let show_center = width >= 660.0;
         // Seven 32pt tools, one 40pt insert button and seven 2pt gaps.
         let center_w = 278.0_f32;
@@ -805,17 +806,17 @@ impl Editor {
                             divider(ui, 16.);
                             let more = tool(ui, '\u{e0ba}', "", "导图操作", false, true);
                             popup(ui, &more, false, 150., |ui| {
-                                if menu_item(ui, Some('\u{e140}'), "子主题", keys.hint(Shortcut::Child).as_deref(), true).clicked() { self.apply(Action::Child(self.selected.clone())); }
-                                if menu_item(ui, Some('\u{e140}'), "同级主题", keys.hint(Shortcut::Sibling).as_deref(), true).clicked() { self.apply(Action::Sibling(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e140}'), "子主题", keys.hint(Shortcut::Child).as_deref(), has_topic).clicked() { self.apply(Action::Child(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e140}'), "同级主题", keys.hint(Shortcut::Sibling).as_deref(), has_topic).clicked() { self.apply(Action::Sibling(self.selected.clone())); }
                                 if menu_item(ui, Some('\u{e140}'), "自由主题", keys.hint(Shortcut::Floating).as_deref(), true).clicked() { self.apply(Action::Float(0., 155.)); }
                                 menu_sep(ui);
-                                if menu_item(ui, Some('\u{e429}'), "联系线", keys.hint(Shortcut::Relation).as_deref(), true).clicked() { self.relation(); }
+                                if menu_item(ui, Some('\u{e429}'), "联系线", keys.hint(Shortcut::Relation).as_deref(), has_topic).clicked() { self.relation(); }
                                 if menu_item(ui, Some('\u{e36d}'), "概要", keys.hint(Shortcut::Summary).as_deref(), range).clicked() { self.structure("summary"); }
                                 if menu_item(ui, Some('\u{e1ca}'), "外框", keys.hint(Shortcut::Boundary).as_deref(), range).clicked() { self.structure("boundary"); }
                                 if menu_item(ui, Some('\u{e439}'), "专区", keys.hint(Shortcut::Zone).as_deref(), self.can_begin_zone()).clicked() { self.begin_zone(); }
-                                if menu_item(ui, Some('\u{e182}'), "标签", keys.hint(Shortcut::Label).as_deref(), true).clicked() { self.field("标签"); }
-                                if menu_item(ui, Some('\u{e1cf}'), "任务", keys.hint(Shortcut::Task).as_deref(), true).clicked() { self.open_task(); }
-                                if menu_item(ui, Some('\u{e132}'), "备注", None, true).clicked() { self.field("备注"); }
+                                if menu_item(ui, Some('\u{e182}'), "标签", keys.hint(Shortcut::Label).as_deref(), has_topic).clicked() { self.field("标签"); }
+                                if menu_item(ui, Some('\u{e1cf}'), "任务", keys.hint(Shortcut::Task).as_deref(), has_topic).clicked() { self.open_task(); }
+                                if menu_item(ui, Some('\u{e132}'), "备注", None, has_topic).clicked() { self.field("备注"); }
                             });
                         }
                     });
@@ -826,27 +827,27 @@ impl Editor {
                     ui.scope_builder(UiBuilder::new().max_rect(center_rect), |ui| {
                         ui.spacing_mut().item_spacing = vec2(2., 0.);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            if tool(ui, '\u{e429}', "", &keys.tip(Shortcut::Relation,"联系线"), self.rel.is_some(), true).clicked() { self.relation(); }
+                            if tool(ui, '\u{e429}', "", &keys.tip(Shortcut::Relation,"联系线"), self.rel.is_some(), has_topic).clicked() { self.relation(); }
                             if tool(ui, '\u{e36d}', "", &keys.tip(Shortcut::Summary,"概要"), false, range).clicked() { self.structure("summary"); }
                             if tool(ui, '\u{e1ca}', "", &keys.tip(Shortcut::Boundary,"外框"), false, range).clicked() { self.structure("boundary"); }
                             if tool(ui, '\u{e439}', "", &keys.tip(Shortcut::Zone,"专区"), self.zone_active(), self.can_begin_zone()).clicked() { self.begin_zone(); }
-                            if tool(ui, '\u{e182}', "", &keys.tip(Shortcut::Label,"标签"), self.panel == Panel::Notes && self.field == "标签", true).clicked() { self.field("标签"); }
-                            if tool(ui, '\u{e1cf}', "", &keys.tip(Shortcut::Task,"任务"), self.left == LeftPanel::Task, true).clicked() { self.open_task(); }
+                            if tool(ui, '\u{e182}', "", &keys.tip(Shortcut::Label,"标签"), self.panel == Panel::Notes && self.field == "标签", has_topic).clicked() { self.field("标签"); }
+                            if tool(ui, '\u{e1cf}', "", &keys.tip(Shortcut::Task,"任务"), self.left == LeftPanel::Task, has_topic).clicked() { self.open_task(); }
                             let insert = insert_button(ui);
                             popup(ui, &insert, false, 176., |ui| {
-                                if menu_item(ui, Some('\u{e140}'), "子主题", keys.hint(Shortcut::Child).as_deref(), true).clicked() { self.apply(Action::Child(self.selected.clone())); }
-                                if menu_item(ui, Some('\u{e140}'), "同级主题", keys.hint(Shortcut::Sibling).as_deref(), true).clicked() { self.apply(Action::Sibling(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e140}'), "子主题", keys.hint(Shortcut::Child).as_deref(), has_topic).clicked() { self.apply(Action::Child(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e140}'), "同级主题", keys.hint(Shortcut::Sibling).as_deref(), has_topic).clicked() { self.apply(Action::Sibling(self.selected.clone())); }
                                 if menu_item(ui, Some('\u{e140}'), "自由主题", keys.hint(Shortcut::Floating).as_deref(), true).clicked() {
                                     let n = self.sheet()["rootTopic"]["children"]["detached"].as_array().map_or(0, Vec::len);
                                     self.apply(Action::Float(0., 155. + n as f32 * 58.));
                                 }
-                                if menu_item(ui, Some('\u{e077}'), "标注", keys.hint(Shortcut::Callout).as_deref(), true).clicked() { self.apply(Action::AddCallout(self.selected.clone())); }
+                                if menu_item(ui, Some('\u{e077}'), "标注", keys.hint(Shortcut::Callout).as_deref(), has_topic).clicked() { self.apply(Action::AddCallout(self.selected.clone())); }
                                 menu_sep(ui);
-                                if menu_item(ui, Some('\u{e0f0}'), "本地图片…", keys.hint(Shortcut::Image).as_deref(), true).clicked() { self.insert_local_image(); }
-                                if menu_item(ui, Some('\u{e130}'), "附件…", keys.hint(Shortcut::Attachment).as_deref(), true).clicked() { self.attach_file(); }
-                                if menu_item(ui, Some('\u{e105}'), "超链接…", keys.hint(Shortcut::Link).as_deref(), true).clicked() { self.field("超链接"); }
-                                if menu_item(ui, Some('\u{e164}'), "公式 (LaTeX)…", keys.hint(Shortcut::Formula).as_deref(), true).clicked() { self.field("公式"); }
-                                if menu_item(ui, Some('\u{e132}'), "备注…", keys.hint(Shortcut::Notes).as_deref(), true).clicked() { self.field("备注"); }
+                                if menu_item(ui, Some('\u{e0f0}'), "本地图片…", keys.hint(Shortcut::Image).as_deref(), has_topic).clicked() { self.insert_local_image(); }
+                                if menu_item(ui, Some('\u{e130}'), "附件…", keys.hint(Shortcut::Attachment).as_deref(), has_topic).clicked() { self.attach_file(); }
+                                if menu_item(ui, Some('\u{e105}'), "超链接…", keys.hint(Shortcut::Link).as_deref(), has_topic).clicked() { self.field("超链接"); }
+                                if menu_item(ui, Some('\u{e164}'), "公式 (LaTeX)…", keys.hint(Shortcut::Formula).as_deref(), has_topic).clicked() { self.field("公式"); }
+                                if menu_item(ui, Some('\u{e132}'), "备注…", keys.hint(Shortcut::Notes).as_deref(), has_topic).clicked() { self.field("备注"); }
                             });
                             let freeform = self.is_freeform();
                             let free_tip = if freeform {

@@ -640,6 +640,74 @@ mod tests {
     }
 
     #[test]
+    fn clear_selection_resets_ranges_and_guards_topic_commands_until_reselected() {
+        let mut e = Editor::new(None, None);
+        let before = e.sheet().clone();
+        let root = e.selected.clone();
+        let a = text(&kids(e.root(), "attached")[0], "id").to_owned();
+        let b = text(&kids(e.root(), "attached")[1], "id").to_owned();
+        e.pick(a.clone());
+        e.apply(Action::RangeSelect(b.clone()));
+        assert!(e.selection.len() > 1 && e.selection_anchor.is_some());
+        e.apply(Action::ShowTopicFormat);
+        dispatch(&mut e, vec![key(Key::Escape, egui::Modifiers::NONE)]);
+        assert!(e.selected.is_empty() && e.selection.is_empty() && e.selection_anchor.is_none());
+        assert!(e.panel == Panel::None && e.node().is_null());
+
+        let none = egui::Modifiers::NONE;
+        dispatch(&mut e, vec![key(Key::Delete, none), key(Key::Tab, none), key(Key::Space, none),
+            egui::Event::Text("x".into()), egui::Event::Paste("test".into())]);
+        e.relation();
+        e.field("备注");
+        e.fill("#123456");
+        assert!(e.panel == Panel::None && e.rel.is_none() && e.edit.is_none());
+        assert!(e.selection.is_empty() && e.selected.is_empty());
+        assert_eq!(e.sheet(), &before);
+        assert!(!e.dirty && !e.history_available(true));
+
+        e.apply(Action::RangeSelect(b.clone()));
+        assert_eq!(e.selection, [b]);
+        e.panel = Panel::Markers;
+        e.left = LeftPanel::Search;
+        e.apply(Action::CanvasBackground);
+        assert!(e.panel == Panel::Markers && e.left == LeftPanel::Search);
+        assert!(e.selection.is_empty());
+        e.nav(Key::ArrowRight);
+        assert_eq!(e.selection, [root]);
+    }
+
+    #[test]
+    fn escape_cancels_inline_edit_before_deselecting_the_topic() {
+        let mut e = Editor::new(None, None);
+        let ctx = egui::Context::default();
+        e.apply(Action::ShowTopicFormat);
+        let before = e.snap();
+        title_frame(&mut e, &ctx, vec![egui::Event::Text("draft".into())]);
+        assert!(e.edit.is_some());
+        title_frame(&mut e, &ctx, vec![key(Key::Escape, egui::Modifiers::NONE)]);
+        assert!(e.edit.is_none() && e.panel == Panel::Format);
+        assert_eq!(e.snap(), before);
+        dispatch(&mut e, vec![key(Key::Escape, egui::Modifiers::NONE)]);
+        assert!(e.panel == Panel::None && e.selection.is_empty() && !e.dirty);
+    }
+
+    #[test]
+    fn background_click_keeps_note_draft_bound_to_its_original_topic() {
+        let mut e = Editor::new(None, None);
+        let id = text(&kids(e.root(), "attached")[0], "id").to_owned();
+        e.pick(id.clone());
+        e.field("备注");
+        e.draft = "only on the child".into();
+        e.apply(Action::CanvasBackground);
+        assert!(e.panel == Panel::Notes && e.selected.is_empty());
+        e.apply_field();
+        assert_eq!(at(e.root(), &e.path_to(&id).unwrap())["notes"]["plain"]["content"], "only on the child");
+        assert!(e.root()["notes"].is_null() && e.selection.is_empty());
+        e.history(true);
+        assert!(e.selected.is_empty() && e.selection.is_empty());
+    }
+
+    #[test]
     fn escape_exits_focus_and_gantt_views() {
         let mut e = Editor::new(None, None);
         e.focus = true;
@@ -856,7 +924,7 @@ pub struct Editor {
     selection_anchor: Option<String>,
     last_autosave: std::time::Instant,
     pub(crate) recovery_owner: Option<String>,
-    editing_rel: Option<String>,
+    field_target: Option<String>,
     pub gantt: bool,
     pub pitch: crate::pitch::PitchState,
     pub filter_highlight: bool,
@@ -922,7 +990,7 @@ impl Editor {
             selection_anchor: None,
             last_autosave: std::time::Instant::now(),
             recovery_owner: None,
-            editing_rel: None,
+            field_target: None,
             gantt: false,
             pitch: crate::pitch::PitchState::default(),
             filter_highlight: false,
@@ -1040,10 +1108,8 @@ impl Editor {
         (!id.is_empty() && locate(self.root(), id, &mut p)).then_some(p)
     }
     pub fn node(&self) -> &Value {
-        at(
-            self.root(),
-            &self.path_to(&self.selected).unwrap_or_default(),
-        )
+        static NONE: Value = Value::Null;
+        self.path_to(&self.selected).map_or(&NONE, |p| at(self.root(), &p))
     }
     fn current_mut(&mut self) -> &mut Value {
         let p = self.path_to(&self.selected).unwrap_or_default();
@@ -1118,6 +1184,21 @@ impl Editor {
         self.edit = None;
     }
 
+    fn clear_topic_selection(&mut self) {
+        self.selected.clear();
+        self.selection.clear();
+        self.selection_anchor = None;
+        self.edit = None;
+        self.inspector_tab = 0;
+        if self.panel == Panel::Format {
+            self.panel = Panel::None;
+            self.canvas.restore_inspector_pan();
+        }
+        if self.rel.take().is_some() {
+            self.message.clear();
+        }
+    }
+
     fn selection_ids(&self) -> Vec<String> {
         self.selection.iter().filter(|id| self.path_to(id).is_some()).cloned().collect()
     }
@@ -1177,6 +1258,7 @@ impl Editor {
     }
 
     fn extend_navigation(&mut self, key: Key) {
+        if self.selected.is_empty() { return self.nav(key); }
         let scoped = self.scoped_sheet();
         let sheet = scoped.as_ref().unwrap_or(&self.doc.sheets[self.index]);
         if let Some(id) = self.canvas.arrow_target(sheet, &self.selected, key) {
@@ -1258,12 +1340,16 @@ impl Editor {
         }
     }
     pub fn start_edit(&mut self) {
+        if self.selected.is_empty() { return; }
         self.pick_single();
         self.edit = Some(text(self.node(), "title").to_string());
         self.outline = false;
     }
     fn pick_single(&mut self) {
-        self.selection = vec![self.selected.clone()];
+        self.selection.clear();
+        if !self.selected.is_empty() {
+            self.selection.push(self.selected.clone());
+        }
         self.selection_anchor = None;
     }
     fn insert(&mut self, id: String, kind: i8) {
@@ -1351,6 +1437,7 @@ impl Editor {
         true
     }
     pub fn structure(&mut self, k: &str) {
+        if self.selected.is_empty() { return; }
         let mut sheet = self.sheet().clone();
         if k == "summary" {
             match crate::structures::insert_selected_summaries(&mut sheet, &self.selection) {
@@ -1409,7 +1496,7 @@ impl Editor {
     pub fn apply(&mut self, a: Action) {
         match a {
             Action::CopyDrop(id, placement) => self.copy_drop(&id, *placement),
-            Action::CanvasBackground => {self.inspector_tab=0;},
+            Action::CanvasBackground => self.clear_topic_selection(),
             Action::ShowTopicFormat => {
                 if !self.focus {
                     self.panel = Panel::Format;
@@ -1422,7 +1509,7 @@ impl Editor {
             Action::RangeSelect(id) => self.range_selection(id),
             Action::MarqueeSelect(ids, additive) => {
                 if !ids.is_empty() {
-                    if additive {
+                    if additive && !self.selected.is_empty() {
                         self.selection_anchor.get_or_insert_with(|| self.selected.clone());
                         for id in ids {
                             if !self.selection.contains(&id) {
@@ -1691,7 +1778,7 @@ impl Editor {
                 }
             }
             Action::EditRelation(rid) => {
-                self.editing_rel = Some(rid);
+                self.field_target = Some(rid);
                 self.field("联系线文字");
             }
             Action::DeleteRelation(rid) => {
@@ -2096,6 +2183,7 @@ impl Editor {
         self.apply(Action::Beside(id.to_owned(), parent_id, true));
     }
     pub fn insert_local_image(&mut self) {
+        if self.selected.is_empty() { return; }
         let Some(path) = rfd::FileDialog::new().add_filter("图片", &["png", "jpg", "jpeg"]).pick_file() else { return; };
         let Ok(img) = image::open(&path) else {
             self.message = "无法读取图片文件".into();
@@ -2113,6 +2201,7 @@ impl Editor {
         self.current_mut()["image"] = json!({"src": src, "width": disp_w.round(), "height": disp_h, "align": "top"});
     }
     pub fn attach_file(&mut self) {
+        if self.selected.is_empty() { return; }
         let Some(path) = rfd::FileDialog::new().pick_file() else { return; };
         let Ok(bytes) = std::fs::read(&path) else {
             self.message = "无法读取附件".into();
@@ -2128,6 +2217,11 @@ impl Editor {
         arr.push(json!({"name": name, "src": src}));
     }
     pub fn field(&mut self, k: &'static str) {
+        if !matches!(k, "画布名称" | "联系线文字") {
+            if self.selected.is_empty() { return; }
+            // A draft can outlive its selection when the user clicks the canvas.
+            self.field_target = Some(self.selected.clone());
+        }
         self.field = k;
         self.draft = match k {
             "备注" => self
@@ -2154,7 +2248,7 @@ impl Editor {
                 .and_then(|e| e["content"]["formula"].as_str())
                 .unwrap_or("")
                 .into(),
-            "联系线文字" => self.editing_rel.as_deref()
+            "联系线文字" => self.field_target.as_deref()
                 .and_then(|rid| self.sheet()["relationships"].as_array()?.iter().find(|r| r["id"] == rid))
                 .and_then(|r| r["title"].as_str())
                 .unwrap_or("")
@@ -2164,15 +2258,31 @@ impl Editor {
         self.panel = Panel::Notes;
     }
     pub fn apply_field(&mut self) {
-        self.mark();
         let s = self.draft.clone();
-        match self.field {
+        self.panel = Panel::None;
+        if self.field == "画布名称" {
+            self.mark();
+            self.doc.sheets[self.index]["title"] = json!(s);
+            return;
+        }
+        let Some(target) = self.field_target.take() else { return; };
+        if self.field == "联系线文字" {
+            if let Some(idx) = self.sheet()["relationships"].as_array().and_then(|a| a.iter().position(|r| r["id"] == target)) {
+                self.mark();
+                self.doc.sheets[self.index]["relationships"][idx]["title"] = json!(s);
+            }
+            return;
+        }
+        let Some(path) = self.path_to(&target) else { return; };
+        self.mark();
+        let field = self.field;
+        let n = at_mut(self.root_mut(), &path);
+        match field {
             "备注" => {
-                let n = self.current_mut();
                 n["notes"] = json!({"plain":{"content":s}});
             }
             "标签" => {
-                self.current_mut()["labels"] = json!(s
+                n["labels"] = json!(s
                     .split(['，', ','])
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -2181,14 +2291,13 @@ impl Editor {
             "超链接" => {
                 let trimmed = s.trim();
                 if trimmed.is_empty() {
-                    if let Some(obj) = self.current_mut().as_object_mut() { obj.remove("href"); }
+                    if let Some(obj) = n.as_object_mut() { obj.remove("href"); }
                 } else {
-                    self.current_mut()["href"] = json!(trimmed);
+                    n["href"] = json!(trimmed);
                 }
             }
             "公式" => {
                 let trimmed = s.trim();
-                let n = self.current_mut();
                 let exts = list(n, "extensions");
                 if trimmed.is_empty() {
                     exts.retain(|e| e["provider"] != "org.xmind.ui.equation");
@@ -2198,16 +2307,8 @@ impl Editor {
                     exts.push(json!({"provider":"org.xmind.ui.equation","content":{"formula":trimmed}}));
                 }
             }
-            "联系线文字" => {
-                if let Some(rid) = self.editing_rel.take() {
-                    if let Some(idx) = self.sheet()["relationships"].as_array().and_then(|a| a.iter().position(|r| r["id"] == rid)) {
-                        self.doc.sheets[self.index]["relationships"][idx]["title"] = json!(s);
-                    }
-                }
-            }
-            _ => self.doc.sheets[self.index]["title"] = json!(s),
+            _ => (),
         }
-        self.panel = Panel::None;
     }
     pub fn confirm(&self) -> bool {
         if !self.confirm_discard() {
@@ -2529,10 +2630,17 @@ impl Editor {
         }
     }
     pub fn relation(&mut self) {
+        if self.selected.is_empty() { return; }
         self.rel = Some(self.selected.clone());
         self.message = "请选择联系线的另一端".into();
     }
     pub fn nav(&mut self, k: Key) {
+        if self.selected.is_empty() {
+            let id = self.scope.clone().unwrap_or_else(|| root_id(self.sheet()));
+            self.canvas.reveal_next(&id);
+            self.pick(id);
+            return;
+        }
         let scoped = self.scoped_sheet();
         let sheet = scoped.as_ref().unwrap_or(&self.doc.sheets[self.index]);
         if let Some(id) = self.canvas.arrow_target(sheet, &self.selected, k) {
@@ -2623,7 +2731,7 @@ impl Editor {
                 *event = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: mods };
             }
         }
-        let title_input = !self.outline && (self.edit.is_some() || !ctx.wants_keyboard_input());
+        let title_input = !self.selected.is_empty() && !self.outline && (self.edit.is_some() || !ctx.wants_keyboard_input());
         // A backend may deliver the physical confirmation key on either side of Commit.
         let candidate_frame = title_input && (self.canvas.title_composing || events.iter().any(|e|
             matches!(e, Event::Ime(ImeEvent::Preedit(s) | ImeEvent::Commit(s)) if !s.is_empty())
@@ -2663,9 +2771,16 @@ impl Editor {
                         if k == Key::Space { paired = Some(" "); }
                         continue;
                     }
-                    if k == Key::Escape && *m == egui::Modifiers::NONE && self.edit.is_none() {
-                        self.pick_single();
-                        self.canvas.cancel_drag();
+                    if k == Key::Escape && *m == egui::Modifiers::NONE {
+                        // Let the active editor or popup handle its own cancellation first.
+                        if busy || ctx.memory(|m| m.any_popup_open()) { continue; }
+                        if *repeat || self.canvas.cancel_drag() {
+                            used[index] = true;
+                            continue;
+                        }
+                        if !self.outline && !self.gantt && !self.focus && self.rel.is_none() {
+                            self.clear_topic_selection();
+                        }
                         self.panel = Panel::None;
                         self.left = LeftPanel::Closed;
                         self.rel = None;
@@ -2735,7 +2850,7 @@ impl Editor {
                             C::Level1 | C::Level2 | C::Level3 | C::Level4 | C::Level5 | C::Level6 | C::Level7 | C::Level8 | C::Level9 => {
                                 self.fold_to_level(1 + cmd as usize - C::Level1 as usize);
                             }
-                            C::FocusBranch => {
+                            C::FocusBranch if self.scope.is_some() || !id.is_empty() => {
                                 self.pick_single();
                                 if self.scope.is_some() { self.scope = None; }
                                 else if id != root_id(self.sheet()) { self.scope = Some(id); }
@@ -2748,7 +2863,7 @@ impl Editor {
                             C::Italic => self.format_key(Key::I),
                             C::Underline => self.format_key(Key::U),
                             C::Bigger | C::Smaller => self.resize_titles(cmd==C::Bigger),
-                            C::CopyStyle => self.style_clipboard = Some(self.node()["style"]["properties"].clone()),
+                            C::CopyStyle if !id.is_empty() => self.style_clipboard = Some(self.node()["style"]["properties"].clone()),
                             C::PasteStyle => if let Some(props) = self.style_clipboard.clone() { self.set_properties(props); },
                             C::ResetStyle => self.set_properties(Value::Null),
                             C::Cut | C::Copy => self.copy_selection(ctx, cmd==C::Cut),
@@ -2804,7 +2919,7 @@ impl Editor {
                         self.paste(s);
                     }
                 }
-                Event::Text(s) | Event::Ime(ImeEvent::Commit(s)) if !busy && !s.trim().is_empty() => {
+                Event::Text(s) | Event::Ime(ImeEvent::Commit(s)) if !busy && !id.is_empty() && !s.trim().is_empty() => {
                     self.pick_single();
                     self.edit = Some(s.clone());
                     self.canvas.typed_replacement = true;
