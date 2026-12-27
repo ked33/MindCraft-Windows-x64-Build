@@ -77,6 +77,7 @@ pub struct Canvas {
     pub wheel_sensitivity: f32,
     pub show_navigator: bool,
     pub show_floating_outline: bool,
+    floating_outline: outliner::FloatingOutline,
     pub show_quick_add: bool,
     layout_cache: Option<LayoutCache>,
     #[cfg(test)]
@@ -89,7 +90,8 @@ impl Default for Canvas {
             pending_fit: true, drag: None, summary_grab:None, marquee: None, selected_rel: None, rel_grab: None, panning: false, drag_cancelled:false, menu: (None, Pos2::ZERO), editing: None,
             title_composing: false, save_after_edit: None, typed_replacement: false, measure_ctx: None, images: Default::default(), highlight_ids: None,
             navigator_grab: None,
-            wheel_zoom: false, wheel_sensitivity: 1.0, show_navigator: true, show_floating_outline: true, show_quick_add: true, layout_cache: None, #[cfg(test)] layout_builds: 0 }
+            wheel_zoom: false, wheel_sensitivity: 1.0, show_navigator: true, show_floating_outline: true,
+            floating_outline: Default::default(), show_quick_add: true, layout_cache: None, #[cfg(test)] layout_builds: 0 }
     }
 }
 
@@ -142,6 +144,14 @@ impl OutlineIndex {
     fn node_index(&self, row: usize) -> usize {
         let n = self.gaps.partition_point(|&(first, _)| first <= row);
         row + self.gaps[..n].last().map_or(0, |&(_, skipped)| skipped)
+    }
+
+    // Reverse the sparse skips without building another per-topic lookup table.
+    fn row_for_node(&self, node: usize) -> Option<usize> {
+        let n = self.gaps.partition_point(|&(first, skipped)| first + skipped <= node);
+        let row = node - self.gaps[..n].last().map_or(0, |&(_, skipped)| skipped);
+        let end = self.gaps.get(n).map_or(self.rows, |&(first, _)| first);
+        (row < end).then_some(row)
     }
 }
 
@@ -1075,7 +1085,11 @@ impl Canvas {
             return None;
         }
         let index = self.layout_cache.as_ref()?.outline.as_ref()?;
-        outliner::floating_rect(area, self.navigator_rect(area), index.rows)
+        self.floating_outline.rect(area, self.navigator_rect(area), index.rows)
+    }
+
+    pub(crate) fn reveal_outline_selection(&mut self) {
+        self.floating_outline.reveal_selection();
     }
 
     pub(crate) fn navigator_rect(&self, area: Rect) -> Option<Rect> {
@@ -1151,12 +1165,14 @@ impl Canvas {
         }
     }
     pub(crate) fn reset_for_sheet(&mut self) {
+        self.floating_outline.close();
         *self = Self {
             views: std::mem::take(&mut self.views),
             wheel_zoom: self.wheel_zoom,
             wheel_sensitivity: self.wheel_sensitivity,
             show_navigator: self.show_navigator,
             show_floating_outline: self.show_floating_outline,
+            floating_outline: std::mem::take(&mut self.floating_outline),
             show_quick_add: self.show_quick_add,
             ..Default::default()
         };
@@ -1277,12 +1293,14 @@ impl Canvas {
         let selected_set: std::collections::HashSet<_> = selected_ids.iter().map(String::as_str).collect();
         self.inspector_widths.extend(map.nodes.iter().filter(|n| selected_set.contains(n.id()))
             .map(|n| (n.id().to_owned(), n.rect.width())));
-        self.inspector_sample=map.index_of(selected).map(|i| &map.nodes[i]).map(|n|(selected.to_owned(),TopicSample{width:n.rect.width(),font:n.font,bold:n.bold,fill:n.fill,ink:n.fg,border:n.border,line:n.line}));
+        let selected_node = map.index_of(selected);
+        self.inspector_sample=selected_node.map(|i| &map.nodes[i]).map(|n|(selected.to_owned(),TopicSample{width:n.rect.width(),font:n.font,bold:n.bold,fill:n.fill,ink:n.fg,border:n.border,line:n.line}));
         let mut actions = vec![];
         if map.nodes.is_empty() { self.layout_cache = Some(cached); return actions; }
         let key = sheet["id"].as_str().unwrap_or(map.nodes[0].id());
         let opening = self.images.begin(ui.ctx(), doc) || self.sheet.as_deref() != Some(key);
         if opening {
+            self.floating_outline.close();
             self.inspector_pan = 0.;
             self.sheet = Some(key.to_owned());
             self.drag = None;
@@ -1326,15 +1344,16 @@ impl Canvas {
         let navigator = self.navigator_rect(area).and_then(|outer| navigator_layout(outer, map));
         let outline = if self.show_floating_outline {
             let index = cached.outline.get_or_insert_with(|| OutlineIndex::new(map));
-            outliner::floating_rect(area, navigator.map(|nav| nav.outer), index.rows)
-                .map(|rect| (index, rect))
+            self.floating_outline.prepare(
+                ui, area, navigator.map(|nav| nav.outer), index.rows,
+                ui.is_enabled() && !response.context_menu_opened(),
+            ).map(|panel| (index, panel))
         } else {
+            self.floating_outline.close();
             cached.outline = None;
             None
         };
-        let pointer_in_outline = outline.as_ref().is_some_and(|(_, rect)| {
-            ui.is_enabled() && ui.rect_contains_pointer(*rect) && !response.context_menu_opened()
-        });
+        let pointer_in_outline = outline.as_ref().is_some_and(|(_, panel)| panel.hovered);
         if navigator.is_none() || !ui.is_enabled() {
             self.navigator_grab = None;
         }
@@ -1903,9 +1922,10 @@ impl Canvas {
             }
             paint_navigator(&preview, layout, map, view, area, &selected_set, paper, dark_paper);
         }
-        if let Some((index, rect)) = outline {
+        if let Some((index, panel)) = outline {
             let id = response.id.with(("floating-outline", doc.resource_id, self.sheet.as_deref(), map.nodes[0].id()));
-            let action = outliner::show_floating(ui, id, rect, pointer_in_outline, index.rows, |row| {
+            let current = selected_node.and_then(|node| index.row_for_node(node));
+            let action = self.floating_outline.show(ui, id, panel, dark_paper, current, |row| {
                 let node = &map.nodes[index.node_index(row)];
                 outliner::FloatingRow {
                     id: node.id(),
@@ -3631,6 +3651,10 @@ mod tests {
         let index = cache.outline.as_ref().unwrap();
         let node = |i| &cache.map.nodes[index.node_index(i)];
         assert_eq!((0..index.rows).map(|i| node(i).id()).collect::<Vec<_>>(), ["r", "a", "x", "b", "c"]);
+        for (i, topic) in cache.map.nodes.iter().enumerate() {
+            let expected = ["r", "a", "x", "b", "c"].iter().position(|&id| id == topic.id());
+            assert_eq!(index.row_for_node(i), expected, "{}", topic.id());
+        }
         assert_eq!(node(2).depth, 2);
         assert!(node(3).branch.has_kids && node(3).folded());
         assert!(node(4).can_fold() && !node(4).branch.has_kids);
@@ -3648,11 +3672,12 @@ mod tests {
         ] {
             let ctx = egui::Context::default();
             let mut canvas = Canvas::default();
-            let mut frame = |events| {
+            let mut frame = |elapsed, events| {
                 let mut actions = vec![];
                 let mut area = Rect::NOTHING;
                 let _ = ctx.run(egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
+                    time: Some(ctx.input(|i| i.time) + elapsed),
                     events, modifiers, ..Default::default()
                 }, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
@@ -3662,11 +3687,15 @@ mod tests {
                 });
                 (canvas.floating_outline_rect(area).unwrap(), actions)
             };
-            let pos = frame(vec![]).0.left_top() + vec2(68., 41.);
+            let bars = frame(0.01, vec![]).0;
+            frame(0.01, vec![Event::PointerMoved(bars.center())]);
+            let card = frame(0.21, vec![]).0;
+            assert!(card.width() > bars.width());
+            let pos = outliner::list_rect(card).left_top() + vec2(63., 36.);
             let mut click = || {
                 let button = |pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers };
-                assert!(frame(vec![Event::PointerMoved(pos), button(true)]).1.is_empty());
-                frame(vec![button(false)]).1
+                assert!(frame(0.01, vec![Event::PointerMoved(pos), button(true)]).1.is_empty());
+                frame(0.01, vec![button(false)]).1
             };
             assert_eq!(click(), vec![expected]);
             if modifiers == Modifiers::NONE {
@@ -3687,6 +3716,7 @@ mod tests {
             let mut area = Rect::NOTHING;
             let output = ctx.run(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 386.))),
+                time: Some(ctx.input(|i| i.time) + 0.11),
                 events,
                 ..Default::default()
             }, |ctx| {
@@ -3699,8 +3729,9 @@ mod tests {
             assert!(!rect.intersects(c.navigator_rect(area).unwrap()));
             let opacity = output.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Rect(r) if r.rect == rect => Some(r.fill.a()),
+                Shape::Rect(r) if s.clip_rect == rect && r.rect.width() == 10. => Some(r.fill.a()),
                 _ => None,
-            }).expect("floating outline panel");
+            }).expect("floating outline panel or dash");
             let labels = output.shapes.iter().filter_map(|s| match &s.shape {
                 Shape::Text(t) if rect.contains_rect(s.clip_rect) && t.galley.job.text.starts_with("Item ") =>
                     Some(t.galley.job.text.clone()),
@@ -3708,11 +3739,17 @@ mod tests {
             }).collect::<Vec<_>>();
             (rect, opacity, labels)
         };
-        let (rect, idle, before) = frame(&mut canvas, vec![]);
+        let (bars, idle, collapsed) = frame(&mut canvas, vec![]);
+        assert!(collapsed.is_empty() && bars.width() <= 32.);
         assert!((127..=128).contains(&idle));
-        assert!(!before.is_empty() && before.len() < 10);
         let camera = (canvas.pan, canvas.zoom);
-        assert_eq!(frame(&mut canvas, vec![Event::PointerMoved(rect.center())]).1, 255);
+        assert_eq!(frame(&mut canvas, vec![Event::PointerMoved(bars.center())]).1, 255);
+        assert_eq!(frame(&mut canvas, vec![]).0, bars);
+        let (rect, opacity, before) = frame(&mut canvas, vec![]);
+        assert!(rect.width() > bars.width() && rect.contains_rect(bars));
+        assert_eq!(opacity, 255);
+        assert!(!before.is_empty() && before.len() < 10);
+        frame(&mut canvas, vec![Event::PointerMoved(outliner::list_rect(rect).center())]);
         for zoom in [false, true] {
             canvas.wheel_zoom = zoom;
             frame(&mut canvas, vec![Event::MouseWheel {
@@ -3722,7 +3759,9 @@ mod tests {
             assert_ne!(after, before);
             assert_eq!((canvas.pan, canvas.zoom), camera);
         }
-        assert_eq!(frame(&mut canvas, vec![Event::PointerMoved(rect.max + vec2(8., 0.))]).1, idle);
+        let (closed, alpha, titles) = frame(&mut canvas, vec![Event::PointerMoved(rect.max + vec2(8., 0.))]);
+        assert_eq!((closed, alpha), (bars, idle));
+        assert!(titles.is_empty());
         canvas.show_floating_outline = false;
         assert_eq!(frame(&mut canvas, vec![]).1, 0);
         assert!(canvas.layout_cache.as_ref().unwrap().outline.is_none());

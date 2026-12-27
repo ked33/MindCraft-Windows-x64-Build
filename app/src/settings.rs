@@ -688,7 +688,7 @@ impl SettingsModal {
                                             if row_toggle(
                                                 ui,
                                                 "显示悬浮大纲",
-                                                Some("在画布左上角显示大纲，单击定位主题，双击编辑"),
+                                                Some("悬停左上角短横线展开大纲，可固定并跟随选中主题"),
                                                 &mut settings.show_floating_outline,
                                                 true,
                                                 dark,

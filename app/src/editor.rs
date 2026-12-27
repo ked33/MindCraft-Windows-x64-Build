@@ -1498,6 +1498,8 @@ impl Editor {
             Action::CopyDrop(id, placement) => self.copy_drop(&id, *placement),
             Action::CanvasBackground => self.clear_topic_selection(),
             Action::ShowTopicFormat => {
+                // Repeat clicks also bring a manually scrolled outline back to this topic.
+                self.canvas.reveal_outline_selection();
                 if !self.focus {
                     self.panel = Panel::Format;
                     self.inspector_tab = 1;

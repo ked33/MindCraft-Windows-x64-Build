@@ -526,8 +526,12 @@ mod tests {
     use super::*;
 
     fn map_frame(ctx: &egui::Context, editor: &mut Editor, events: Vec<egui::Event>) -> Rect {
+        map_output(ctx, editor, events).0
+    }
+
+    fn map_output(ctx: &egui::Context, editor: &mut Editor, events: Vec<egui::Event>) -> (Rect, egui::FullOutput) {
         let mut area = Rect::NOTHING;
-        let _ = ctx.run(egui::RawInput {
+        let output = ctx.run(egui::RawInput {
             screen_rect: Some(rect(0., 0., 1000., 700.)),
             // Two releases are 600 ms apart so the second is a separate click.
             time: Some(ctx.input(|i| i.time) + 0.3),
@@ -540,7 +544,7 @@ mod tests {
                 editor.show_zone_map(ui);
             });
         });
-        area
+        (area, output)
     }
 
     #[test]
@@ -606,7 +610,12 @@ mod tests {
         ]}});
         editor.reset(doc, None);
         let area = map_frame(&ctx, &mut editor, vec![]);
+        let bars = editor.canvas.floating_outline_rect(area).unwrap();
+        map_frame(&ctx, &mut editor, vec![egui::Event::PointerMoved(bars.center())]);
+        map_frame(&ctx, &mut editor, vec![]);
         let outline = editor.canvas.floating_outline_rect(area).unwrap();
+        assert!(outline.width() > bars.width());
+        let list = crate::outliner::list_rect(outline);
         let click = |editor: &mut Editor, pos| {
             for pressed in [true, false] {
                 map_frame(&ctx, editor, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
@@ -615,14 +624,14 @@ mod tests {
             }
         };
         editor.canvas.pan = vec2(1600., -850.);
-        click(&mut editor, outline.left_top() + vec2(68., 41.));
+        click(&mut editor, list.left_top() + vec2(63., 36.));
         assert_eq!(editor.selection, ["a"]);
         assert!(editor.panel == Panel::None && !editor.dirty);
         map_frame(&ctx, &mut editor, vec![]);
         let (x, y) = editor.canvas.topic_centers(&ctx, editor.sheet())["a"];
         assert!((editor.canvas.pan + vec2(x, y) * editor.canvas.zoom).length() < 0.01);
 
-        click(&mut editor, outline.left_top() + vec2(28., 41.));
+        click(&mut editor, list.left_top() + vec2(23., 36.));
         assert_eq!(editor.node()["branch"], "folded");
         map_frame(&ctx, &mut editor, vec![]);
         assert!(editor.canvas.floating_outline_rect(area).unwrap().height() < outline.height());
@@ -630,6 +639,85 @@ mod tests {
         map_frame(&ctx, &mut editor, vec![]);
         assert_eq!(editor.canvas.floating_outline_rect(area), Some(outline));
         assert_ne!(editor.node()["branch"], "folded");
+    }
+
+    #[test]
+    fn floating_outline_follows_canvas_clicks_and_respects_manual_scrolling() {
+        use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Shape};
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(None, None);
+        let mut doc = Document::blank();
+        let children: Vec<_> = (0..100).map(|i| {
+            json!({"id":format!("n{i}"), "title":format!("Item {i}")})
+        }).collect();
+        doc.sheets[0]["rootTopic"] = json!({"id":"r","title":"Root","children":{"attached":children}});
+        editor.reset(doc, None);
+        let area = map_frame(&ctx, &mut editor, vec![]);
+        let centers = editor.canvas.topic_centers(&ctx, editor.sheet());
+        let click = |e: &mut Editor, pos| {
+            for pressed in [true, false] {
+                map_frame(&ctx, e, vec![Event::PointerMoved(pos), Event::PointerButton {
+                    pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                }]);
+            }
+        };
+        let click_topic = |e: &mut Editor, id: &str, pos: Pos2| {
+            let (x, y) = centers[id];
+            e.canvas.zoom = 1.;
+            e.canvas.pan = pos - area.center() - vec2(x, y);
+            map_frame(&ctx, e, vec![Event::PointerMoved(pos)]);
+            click(e, pos);
+            assert_eq!(e.selected, id);
+        };
+
+        // A topic in the former card area is clickable while only dashes are visible.
+        click_topic(&mut editor, "n99", area.min + vec2(145., 105.));
+        let (_, output) = map_output(&ctx, &mut editor, vec![]);
+        let bars = editor.canvas.floating_outline_rect(area).unwrap();
+        let dashes: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Rect(r) if s.clip_rect == bars => Some(r),
+            _ => None,
+        }).collect();
+        assert!(dashes.len() > 2 && dashes.len() < 101);
+        assert!(dashes.windows(2).all(|w| w[0].rect.bottom() < w[1].rect.top()));
+        let active = dashes.last().unwrap();
+        assert!(active.rect.width() > dashes[0].rect.width());
+        assert!(active.rect.height() > dashes[0].rect.height());
+        assert_eq!(active.fill, crate::interface::ChromePalette::new(ctx.style().visuals.dark_mode).acc);
+
+        map_frame(&ctx, &mut editor, vec![Event::PointerMoved(bars.center())]);
+        let (_, opened) = map_output(&ctx, &mut editor, vec![]);
+        let card = editor.canvas.floating_outline_rect(area).unwrap();
+        let list = crate::outliner::list_rect(card);
+        let shows = |output: &egui::FullOutput, title: &str| output.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Text(t) if t.galley.text() == title
+                && list.contains_rect(s.clip_rect) && list.contains(t.pos + t.galley.size() * 0.5))
+        });
+        assert!(shows(&opened, "Item 99"));
+        let pin = card.right_top() + vec2(-17., 17.);
+        click(&mut editor, pin);
+        click_topic(&mut editor, "n34", area.center());
+        assert_eq!(editor.canvas.floating_outline_rect(area), Some(card));
+        let (_, followed) = map_output(&ctx, &mut editor, vec![]);
+        assert!(shows(&followed, "Item 34") && !shows(&followed, "Item 99"));
+
+        let camera = (editor.canvas.pan, editor.canvas.zoom);
+        map_frame(&ctx, &mut editor, vec![Event::PointerMoved(list.center()), Event::MouseWheel {
+            unit: MouseWheelUnit::Point, delta: vec2(0., -480.), modifiers: Modifiers::NONE,
+        }]);
+        // Let egui finish applying its smoothed wheel delta before leaving the list.
+        for _ in 0..20 { map_frame(&ctx, &mut editor, vec![]); }
+        let (_, scrolled) = map_output(&ctx, &mut editor, vec![Event::PointerMoved(area.center())]);
+        assert!(!shows(&scrolled, "Item 34"));
+        assert_eq!((editor.canvas.pan, editor.canvas.zoom), camera);
+        click(&mut editor, area.center());
+        let (_, again) = map_output(&ctx, &mut editor, vec![]);
+        assert!(shows(&again, "Item 34"));
+
+        click(&mut editor, pin);
+        map_frame(&ctx, &mut editor, vec![Event::PointerMoved(area.center())]);
+        assert_eq!(editor.canvas.floating_outline_rect(area), Some(bars));
+        assert!(!editor.dirty && !editor.history_available(true));
     }
 
     #[test]

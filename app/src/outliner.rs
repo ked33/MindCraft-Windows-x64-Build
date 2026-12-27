@@ -45,17 +45,151 @@ fn title_action(response: &egui::Response, id: &str) -> Option<Action> {
 
 const ROW_HEIGHT: f32 = 24.;
 const INSET: f32 = 5.;
+const HEADER: f32 = 24.;
+const HOVER_DELAY: f64 = 0.2;
+const DASH_WIDTH: f32 = 10.;
+const ACTIVE_WIDTH: f32 = 14.;
+const DASH_PADDING: f32 = 8.;
+const DASH_STEP: f32 = 8.;
 
-pub(crate) fn floating_rect(area: Rect, navigator: Option<Rect>, rows: usize) -> Option<Rect> {
+fn card_rect(area: Rect, navigator: Option<Rect>, rows: usize) -> Option<Rect> {
     let mut room = area.shrink(12.);
     if let Some(nav) = navigator {
         room.max.y = nav.top() - 12.;
     }
     let width = (area.width() * 0.4).clamp(112., 236.).min(room.width());
-    let available = room.height().min(area.height() * 0.42) - 2. * INSET;
+    let available = room.height().min(area.height() * 0.42) - 2. * INSET - HEADER;
     let visible = (available / ROW_HEIGHT).floor().min(rows.min(13) as f32);
     (visible >= 1. && width >= 100.)
-        .then(|| Rect::from_min_size(room.min, vec2(width, visible * ROW_HEIGHT + 2. * INSET)))
+        .then(|| Rect::from_min_size(room.min, vec2(width, HEADER + visible * ROW_HEIGHT + 2. * INSET)))
+}
+
+pub(crate) fn list_rect(card: Rect) -> Rect {
+    let mut list = card.shrink(INSET);
+    list.min.y += HEADER;
+    list
+}
+
+fn bars_rect(card: Rect, rows: usize) -> Rect {
+    let height = (rows as f32 * DASH_STEP + 2. * DASH_PADDING).min(card.height());
+    Rect::from_min_size(card.min, vec2(ACTIVE_WIDTH + 2. * DASH_PADDING, height))
+}
+
+fn first_visible(rows: usize, visible: usize, current: Option<usize>) -> usize {
+    current.unwrap_or(0).saturating_sub(visible / 2).min(rows.saturating_sub(visible))
+}
+
+/// Per editor, independent of the cached tree and the saved workbook.
+#[derive(Default)]
+pub(crate) struct FloatingOutline {
+    pinned: bool,
+    expanded: bool,
+    hover_since: Option<f64>,
+    last_focus: Option<(egui::Id, Option<usize>)>,
+}
+
+pub(crate) struct FloatingPanel {
+    rect: Rect,
+    rows: usize,
+    pub hovered: bool,
+}
+
+impl FloatingOutline {
+    pub fn close(&mut self) {
+        self.expanded = false;
+        self.hover_since = None;
+        self.last_focus = None;
+    }
+
+    pub fn reveal_selection(&mut self) {
+        self.last_focus = None;
+    }
+
+    pub fn rect(&self, area: Rect, navigator: Option<Rect>, rows: usize) -> Option<Rect> {
+        let card = card_rect(area, navigator, rows)?;
+        Some(if self.expanded { card } else { bars_rect(card, rows) })
+    }
+
+    // Resolve the hit area before the map handles clicks, wheels or zone gestures.
+    pub fn prepare(
+        &mut self, ui: &Ui, area: Rect, navigator: Option<Rect>, rows: usize, enabled: bool,
+    ) -> Option<FloatingPanel> {
+        let Some(card) = card_rect(area, navigator, rows) else {
+            self.close();
+            return None;
+        };
+        let (now, down, origin, clicked) = ui.input(|i| {
+            (i.time, i.pointer.any_down(), i.pointer.press_origin(), i.pointer.primary_clicked())
+        });
+        let over_card = enabled && ui.rect_contains_pointer(card);
+        let dragging = down && origin.is_some_and(|p| card.contains(p));
+        if self.pinned || (self.expanded && (over_card || dragging)) {
+            self.expanded = true;
+            return Some(FloatingPanel { rect: card, rows, hovered: over_card });
+        }
+        if self.expanded {
+            self.close();
+        }
+        let bars = bars_rect(card, rows);
+        let hovered = over_card && ui.rect_contains_pointer(bars);
+        if hovered && !down {
+            let since = *self.hover_since.get_or_insert(now);
+            let remaining = HOVER_DELAY - (now - since);
+            if clicked || remaining <= 0. {
+                self.expanded = true;
+                self.hover_since = None;
+                return Some(FloatingPanel { rect: card, rows, hovered });
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        } else {
+            self.hover_since = None;
+        }
+        Some(FloatingPanel { rect: bars, rows, hovered })
+    }
+}
+
+fn paint_dashes(ui: &Ui, rect: Rect, rows: usize, current: Option<usize>, hovered: bool, dark_paper: bool) {
+    let colors = ChromePalette::new(dark_paper);
+    let room = rect.height() - 2. * DASH_PADDING;
+    let shown = rows.min((room / 4.).floor() as usize);
+    let step = (room / shown as f32).min(DASH_STEP);
+    let first = first_visible(rows, shown, current);
+    let painter = ui.painter_at(rect);
+    for n in 0..shown {
+        let row = first + n;
+        let (width, height, color) = if current == Some(row) {
+            (ACTIVE_WIDTH, 2.5, colors.acc)
+        } else {
+            let color = if current.is_some_and(|i| row < i) { colors.ink } else { colors.muted };
+            (DASH_WIDTH, 1.5, color.gamma_multiply(if hovered { 1. } else { 0.5 }))
+        };
+        let y = DASH_PADDING + (n as f32 + 0.5) * step;
+        let start = rect.min + vec2(DASH_PADDING, y - height * 0.5);
+        painter.rect_filled(Rect::from_min_size(start, vec2(width, height)), 1., color);
+    }
+}
+
+fn draw_header(ui: &Ui, card: Rect, id: egui::Id, pinned: &mut bool, colors: ChromePalette) {
+    let top = card.shrink(INSET).left_top();
+    let button = Rect::from_min_size(pos2(card.right() - INSET - HEADER, top.y), egui::Vec2::splat(HEADER));
+    let response = ui.interact(button, id.with("pin"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if *pinned { "取消固定" } else { "固定大纲" });
+    if response.clicked() {
+        *pinned = !*pinned;
+    }
+    let painter = ui.painter();
+    painter.text(top + vec2(7., HEADER / 2.), Align2::LEFT_CENTER, "大纲", FontId::proportional(13.), colors.muted);
+    if *pinned || response.hovered() {
+        painter.rect_filled(button.shrink(1.), 5., if *pinned { colors.tint } else { colors.hover_bg });
+    }
+    let stroke = Stroke::new(1.5, if *pinned { colors.acc } else { colors.muted });
+    let p = |x, y| button.center() + vec2(x, y);
+    painter.line_segment([p(-4., -6.), p(4., -6.)], stroke);
+    painter.add(egui::Shape::line(vec![
+        p(-3., -6.), p(-2.5, -1.), p(-5., 2.), p(5., 2.), p(2.5, -1.), p(3., -6.),
+    ], stroke));
+    painter.line_segment([p(0., 2.), p(0., 7.)], stroke);
 }
 
 /// A borrowed view of a cached topic. Only the rows in the scroll viewport are requested.
@@ -67,30 +201,52 @@ pub(crate) struct FloatingRow<'a> {
     pub selected: bool,
 }
 
-pub(crate) fn show_floating<'a>(
-    ui: &mut Ui,
-    id: egui::Id,
-    rect: Rect,
-    hovered: bool,
-    rows: usize,
+impl FloatingOutline {
+    pub fn show<'a>(
+        &mut self, ui: &mut Ui, id: egui::Id, panel: FloatingPanel, dark_paper: bool,
+        current: Option<usize>, row_at: impl Fn(usize) -> FloatingRow<'a>,
+    ) -> Option<Action> {
+        let FloatingPanel { rect, rows, hovered } = panel;
+        // Include the padding in hit testing so presses cannot pass through to the map.
+        let response = ui.interact(rect, id, Sense::click_and_drag());
+        if !self.expanded {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            paint_dashes(ui, rect, rows, current, hovered, dark_paper);
+            return None;
+        }
+        let colors = ChromePalette::of(ui);
+        let list = list_rect(rect);
+        let mut body = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(list));
+        body.set_clip_rect(ui.clip_rect().intersect(rect));
+        if !hovered {
+            body.multiply_opacity(0.5);
+        }
+        body.painter().rect(
+            rect, 8., colors.pill_bg, Stroke::new(1_f32, colors.pill_border), egui::StrokeKind::Inside,
+        );
+        draw_header(&body, rect, id, &mut self.pinned, colors);
+        body.set_clip_rect(body.clip_rect().intersect(list));
+        body.spacing_mut().item_spacing.y = 0.;
+        // Only jump on entry or a new map selection. Keep the row still for double clicks.
+        let reveal = match self.last_focus.replace((id, current)) {
+            Some((previous_id, previous)) if previous_id == id => previous != current && !hovered,
+            _ => true,
+        };
+        let mut scroll = ScrollArea::vertical().min_scrolled_height(0.).auto_shrink([false, false]);
+        if reveal && current.is_some() {
+            let visible = (list.height() / ROW_HEIGHT).round() as usize;
+            scroll = scroll.vertical_scroll_offset(first_visible(rows, visible, current) as f32 * ROW_HEIGHT);
+        }
+        show_rows(&mut body, scroll, colors, rows, row_at)
+    }
+}
+
+fn show_rows<'a>(
+    body: &mut Ui, scroll: ScrollArea, colors: ChromePalette, rows: usize,
     row_at: impl Fn(usize) -> FloatingRow<'a>,
 ) -> Option<Action> {
-    let colors = ChromePalette::of(ui);
-    // Catch presses in the inset as well as the rows. The child never grows the canvas.
-    ui.interact(rect, id, Sense::click_and_drag());
-    let mut body = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect.shrink(INSET)));
-    body.set_clip_rect(ui.clip_rect().intersect(rect));
-    if !hovered {
-        body.multiply_opacity(0.5);
-    }
-    body.painter().rect(
-        rect, 8., colors.pill_bg, Stroke::new(1_f32, colors.pill_border), egui::StrokeKind::Inside,
-    );
-    body.set_clip_rect(body.clip_rect().intersect(rect.shrink(INSET)));
-    body.spacing_mut().item_spacing.y = 0.;
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show_rows(&mut body, ROW_HEIGHT, rows, |ui, visible| {
+    scroll
+        .show_rows(body, ROW_HEIGHT, rows, |ui, visible| {
             let mut action = None;
             for index in visible {
                 let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
