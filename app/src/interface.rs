@@ -396,21 +396,60 @@ mod chrome_tests {
 
     #[test]
     fn zone_toolbar_gesture_edits_the_map_without_panning_it() {
-        let ctx=Context::default();style(&ctx);let mut ed=Editor::new(None,None);
-        let frame=|e:&mut Editor,events|ctx.run(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1180.,760.))),events,..Default::default()},|ctx|{
-            e.keys(ctx);e.command_bar(ctx);CentralPanel::default().show(ctx,|ui|e.show_zone_map(ui));
-        });
-        let button=|p,pressed|Event::PointerButton{pos:p,pressed,button:PointerButton::Primary,modifiers:Modifiers::NONE};
-        for _ in 0..3 {frame(&mut ed,vec![]);}
-        let out=frame(&mut ed,vec![]);
-        let tool=out.shapes.iter().find_map(|s|match &s.shape {Shape::Text(t) if t.galley.text()=="\u{e439}"=>Some(t.pos+t.galley.size()*0.5),_=>None}).unwrap();
-        let before=ed.sheet().clone();let pan=ed.canvas.pan;
-        frame(&mut ed,vec![Event::PointerMoved(tool),button(tool,true)]);frame(&mut ed,vec![button(tool,false)]);
+        let ctx = Context::default();
+        style(&ctx);
+        let mut ed = Editor::new(None, None);
+        let frame = |e: &mut Editor, events| {
+            let mut area = Rect::NOTHING;
+            let output = ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1180., 760.))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                e.keys(ctx);
+                e.command_bar(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    area = ui.available_rect_before_wrap();
+                    e.show_zone_map(ui);
+                });
+            });
+            (output, area)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        for _ in 0..3 {
+            frame(&mut ed, vec![]);
+        }
+        let (out, area) = frame(&mut ed, vec![]);
+        let tool = out.shapes.iter().find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == "\u{e439}" => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).expect("zone toolbar button");
+        let before = ed.sheet().clone();
+        let pan = ed.canvas.pan;
+        frame(&mut ed, vec![Event::PointerMoved(tool), button(tool, true)]);
+        frame(&mut ed, vec![button(tool, false)]);
         assert!(ed.zone_active());
-        let (a,b)=(pos2(145.,105.),pos2(295.,180.));
-        frame(&mut ed,vec![Event::PointerMoved(a),button(a,true)]);frame(&mut ed,vec![Event::PointerMoved(b)]);frame(&mut ed,vec![button(b,false)]);
-        assert_eq!(ed.sheet()["zones"][0]["size"],serde_json::json!({"width":150.,"height":75.}));
-        assert_eq!(ed.canvas.pan,pan);ed.history(true);assert_eq!(ed.sheet(),&before);
+        let outline = ed.canvas.floating_outline_rect(area).expect("default floating outline");
+        let drag = |e: &mut Editor, start: Pos2| {
+            let end = start + vec2(150., 75.);
+            frame(e, vec![Event::PointerMoved(start), button(start, true)]);
+            frame(e, vec![Event::PointerMoved(end)]);
+            frame(e, vec![button(end, false)]);
+        };
+
+        // Starting on the outline must not create a zone even if the drag ends on the map.
+        drag(&mut ed, outline.center());
+        assert!(ed.zone_active());
+        assert_eq!(ed.sheet(), &before);
+        assert_eq!(ed.canvas.pan, pan);
+
+        drag(&mut ed, outline.right_top() + vec2(32., 32.));
+        assert_eq!(ed.sheet()["zones"][0]["size"], serde_json::json!({"width":150.,"height":75.}));
+        assert_eq!(ed.canvas.pan, pan);
+        ed.history(true);
+        assert_eq!(ed.sheet(), &before);
     }
 
     #[test]
