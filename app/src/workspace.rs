@@ -85,6 +85,7 @@ impl Workspace {
         ed.canvas.wheel_zoom = library.settings.wheel_behavior == crate::settings::WheelBehavior::Zoom;
         ed.canvas.wheel_sensitivity = library.settings.wheel_sensitivity;
         ed.canvas.show_navigator = library.settings.show_canvas_navigator;
+        ed.canvas.show_floating_outline = library.settings.show_floating_outline;
         ed.canvas.show_quick_add = library.settings.show_quick_add;
         Self {
             library,
@@ -130,6 +131,7 @@ impl Workspace {
             tab.canvas.wheel_zoom = s.wheel_behavior == crate::settings::WheelBehavior::Zoom;
             tab.canvas.wheel_sensitivity = s.wheel_sensitivity;
             tab.canvas.show_navigator = s.show_canvas_navigator;
+            tab.canvas.show_floating_outline = s.show_floating_outline;
             tab.canvas.show_quick_add = s.show_quick_add;
         }
     }

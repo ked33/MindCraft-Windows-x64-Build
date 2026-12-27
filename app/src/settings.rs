@@ -165,6 +165,7 @@ pub struct AppSettings {
     pub wheel_behavior: WheelBehavior,
     pub wheel_sensitivity: f32,
     pub show_canvas_navigator: bool,
+    pub show_floating_outline: bool,
     pub show_quick_add: bool,
     pub edit_new_topic: bool,
     pub default_layout: usize,
@@ -192,6 +193,7 @@ impl Default for AppSettings {
             wheel_behavior: WheelBehavior::Pan,
             wheel_sensitivity: 1.0,
             show_canvas_navigator: true,
+            show_floating_outline: true,
             show_quick_add: true,
             edit_new_topic: false,
             default_layout: 0,
@@ -248,6 +250,9 @@ impl AppSettings {
         }
         if let Some(v) = cfg["showCanvasNavigator"].as_bool() {
             s.show_canvas_navigator = v;
+        }
+        if let Some(v) = cfg["showFloatingOutline"].as_bool() {
+            s.show_floating_outline = v;
         }
         if let Some(v) = cfg["showQuickAdd"].as_bool() {
             s.show_quick_add = v;
@@ -307,6 +312,7 @@ impl AppSettings {
             "wheelBehavior": self.wheel_behavior.as_str(),
             "wheelSensitivity": self.wheel_sensitivity,
             "showCanvasNavigator": self.show_canvas_navigator,
+            "showFloatingOutline": self.show_floating_outline,
             "showQuickAdd": self.show_quick_add,
             "editNewTopic": self.edit_new_topic,
             "defaultLayout": self.default_layout,
@@ -673,6 +679,17 @@ impl SettingsModal {
                                                 "显示画布导航预览",
                                                 Some("在画布左下角常显全局预览，可点击或拖动定位"),
                                                 &mut settings.show_canvas_navigator,
+                                                true,
+                                                dark,
+                                            ) {
+                                                changed = true;
+                                            }
+                                            group_sep(ui, dark);
+                                            if row_toggle(
+                                                ui,
+                                                "显示悬浮大纲",
+                                                Some("在画布左上角显示大纲，单击定位主题，双击编辑"),
+                                                &mut settings.show_floating_outline,
                                                 true,
                                                 dark,
                                             ) {
@@ -1070,6 +1087,8 @@ mod tests {
         assert_eq!(migrated.wheel_behavior, WheelBehavior::Pan);
         assert!((migrated.wheel_sensitivity - 1.0).abs() < f32::EPSILON);
         assert!(migrated.show_canvas_navigator);
+        assert!(migrated.show_floating_outline);
+        assert!(AppSettings::from_json(&json!({"showCanvasNavigator": false})).show_floating_outline);
         assert!(migrated.show_quick_add);
         assert!(migrated.hide_windows_title_bar);
         assert!(!migrated.edit_new_topic);
@@ -1088,6 +1107,7 @@ mod tests {
             wheel_behavior: WheelBehavior::Zoom,
             wheel_sensitivity: 2.5,
             show_canvas_navigator: false,
+            show_floating_outline: false,
             show_quick_add: false,
             edit_new_topic: true,
             default_layout: 6,
@@ -1171,11 +1191,15 @@ mod tests {
                 assert_eq!(modal.tab, target);
                 let output = frame(&mut modal, &mut settings, vec![]);
                 if round == 1 {
-                    let switch = output.shapes.iter().find_map(|s| match &s.shape {
+                    let mut switches = output.shapes.iter().filter_map(|s| match &s.shape {
                         Shape::Rect(r) if (r.rect.size() - vec2(38., 22.)).length() < 0.1 => Some(r.rect.center()),
                         _ => None,
-                    }).expect("navigator switch");
-                    click(&mut modal, &mut settings, switch);
+                    });
+                    click(&mut modal, &mut settings, switches.next().expect("navigator switch"));
+                    assert!(!settings.show_canvas_navigator);
+                    assert!(settings.show_floating_outline);
+                    click(&mut modal, &mut settings, switches.next().expect("floating outline switch"));
+                    assert!(!settings.show_floating_outline);
                     assert!(!settings.show_canvas_navigator);
                 }
                 let close = output.shapes.iter().find_map(|s| match &s.shape {

@@ -1,5 +1,6 @@
 use crate::document::Document;
 use crate::layouts::LayoutKind;
+use crate::outliner;
 use crate::settings::clamp_wheel_sensitivity;
 use eframe::egui::{self, pos2, vec2, Color32 as Color, FontId, Painter, Pos2, Rect, Stroke, Vec2};
 use serde_json::Value;
@@ -75,6 +76,7 @@ pub struct Canvas {
     pub wheel_zoom: bool,
     pub wheel_sensitivity: f32,
     pub show_navigator: bool,
+    pub show_floating_outline: bool,
     pub show_quick_add: bool,
     layout_cache: Option<LayoutCache>,
     #[cfg(test)]
@@ -87,7 +89,7 @@ impl Default for Canvas {
             pending_fit: true, drag: None, summary_grab:None, marquee: None, selected_rel: None, rel_grab: None, panning: false, drag_cancelled:false, menu: (None, Pos2::ZERO), editing: None,
             title_composing: false, save_after_edit: None, typed_replacement: false, measure_ctx: None, images: Default::default(), highlight_ids: None,
             navigator_grab: None,
-            wheel_zoom: false, wheel_sensitivity: 1.0, show_navigator: true, show_quick_add: true, layout_cache: None, #[cfg(test)] layout_builds: 0 }
+            wheel_zoom: false, wheel_sensitivity: 1.0, show_navigator: true, show_floating_outline: true, show_quick_add: true, layout_cache: None, #[cfg(test)] layout_builds: 0 }
     }
 }
 
@@ -104,6 +106,43 @@ struct LayoutCacheKey {
 struct LayoutCache {
     key: LayoutCacheKey,
     map: Map,
+    outline: Option<OutlineIndex>,
+}
+
+// Map::collect already lays out attached topics in outline order. Detached trees
+// follow the root's range. Only summaries and callouts can interrupt that range.
+struct OutlineIndex {
+    rows: usize,
+    // (first row after a skipped subtree, cumulative number of skipped nodes)
+    gaps: Vec<(usize, usize)>,
+}
+
+impl OutlineIndex {
+    fn new(map: &Map) -> Self {
+        let nodes = &map.nodes;
+        let mut gaps = Vec::new();
+        let mut skipped = 0;
+        let end = nodes[0].end;
+        // Ordinary trees need neither a second traversal nor a row index allocation.
+        let mut i = map.first_outline_gap.unwrap_or(end);
+        while i < end {
+            let node = &nodes[i];
+            if node.summary || node.callout {
+                let row = i - skipped;
+                skipped += node.end - i;
+                i = node.end;
+                gaps.push((row, skipped));
+            } else {
+                i += 1;
+            }
+        }
+        Self { rows: end - skipped, gaps }
+    }
+
+    fn node_index(&self, row: usize) -> usize {
+        let n = self.gaps.partition_point(|&(first, _)| first <= row);
+        row + self.gaps[..n].last().map_or(0, |&(_, skipped)| skipped)
+    }
 }
 
 fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
@@ -341,7 +380,7 @@ pub(crate) fn uniform_topic_widths(sheet: &Value) -> bool {
 struct Summary { index: usize, range: RangeInclusive<usize>, stroke: Stroke }
 
 struct Node {
-    id: String, raw_title: String, folded: bool, can_fold: bool, has_position: bool,
+    id: String, raw_title: String, branch: outliner::Branch, has_detached: bool, has_position: bool,
     markers: Vec<String>, detached_owner: Option<usize>,
     parent: Option<usize>, kids: Vec<usize>, end: usize,
     side: f32, depth: usize, accent: Color, fill: Color, rect: Rect, span: f32,
@@ -360,8 +399,8 @@ impl Node {
     fn id(&self) -> &str { &self.id }
     #[cfg(test)]
     fn title(&self) -> &str { if self.raw_title.is_empty() { "未命名主题" } else { &self.raw_title } }
-    fn folded(&self) -> bool { self.folded }
-    fn can_fold(&self) -> bool { self.can_fold }
+    fn folded(&self) -> bool { self.branch.folded }
+    fn can_fold(&self) -> bool { self.branch.has_kids || self.has_detached }
     fn badge(&self) -> Pos2 { self.rect.center() + vec2(self.side * (self.rect.width()*0.5 + 10.), 0.) }
     fn gap(&self) -> f32 {
         (match (self.classic,self.depth) {(true,0)=>56.,(true,_)=>6.,(false,0)=>35.,_=>13.}) * if self.compact {0.55} else {1.}
@@ -378,6 +417,7 @@ struct Map {
     nodes: Vec<Node>, layout: usize, colors: Vec<Color>, cjk_font: String,
     compact: bool, classic: bool, dark_paper: bool, tapered: bool, hand_drawn: bool,
     boundaries: Vec<Boundary>, cached_bounds: Rect, id_index: HashMap<String, usize>,
+    first_outline_gap: Option<usize>,
 }
 impl Map {
     fn build(p: &Painter, sheet: &Value, layout: usize, palette: usize) -> Self {
@@ -399,6 +439,7 @@ impl Map {
         let mut m = Self {
             nodes: vec![], layout, colors, cjk_font, compact: sheet["compactLayoutModeLevel"]=="Second", classic, dark_paper,
             tapered, hand_drawn, boundaries: vec![], cached_bounds: Rect::NOTHING, id_index: HashMap::new(),
+            first_outline_gap: None,
         };
         let root = &sheet["rootTopic"];
         if !root.is_object() {return m;}
@@ -581,10 +622,11 @@ impl Map {
         let mut size = topic_layout::shape_size(shape, inner);
         size.x = size.x.max(custom.unwrap_or(if theme.is_object() { 0. } else { 36. }));
         let pad = pad + vec2(topic_layout::inset_x(shape, size.x, size.y), (size.y - inner.y) * 0.5);
-        let can_fold = !children(v, "attached").is_empty() || !children(v, "detached").is_empty();
+        let (branch, attached) = outliner::Branch::read(v);
+        let detached = children(v, "detached");
         let n = Node {
             id: field(v, "id").to_owned(), raw_title: raw_title.to_owned(),
-            folded: v["branch"] == "folded", can_fold, has_position: v.get("position").is_some(),
+            branch, has_detached: !detached.is_empty(), has_position: v.get("position").is_some(),
             markers, detached_owner,
             parent, kids:vec![], end:i+1, side, depth, accent, fill, rect:Rect::from_center_size(Pos2::ZERO, size), span:0., font, pad, labels, title_text, meta,
             shape: shape.to_owned(), cjk_font:cjk_font.to_owned(),endpoint:branch_style.text("arrow-end-class").to_owned(),compact: self.compact, classic,
@@ -593,12 +635,14 @@ impl Map {
             line, border, summary: role=="summaryTopic", summaries: vec![],
             callout: role=="callout", callouts: vec![], href, equation, has_attachment,
             structure, subtree_w: 0. };
+        if n.summary || n.callout {
+            self.first_outline_gap.get_or_insert(i);
+        }
         self.nodes.push(n);
         raw_nodes.push(v);
         let mut kids = vec![];
         if !self.nodes[i].folded() {
-            for f in children(v, "detached") { floats.push((Some(i), f)); }
-            let attached = children(v, "attached");
+            for f in detached { floats.push((Some(i), f)); }
             let right_count = v["extensions"].as_array().into_iter().flatten()
                 .filter(|e| e["provider"] == "org.xmind.ui.map.unbalanced")
                 .flat_map(|e| e["content"].as_array().into_iter().flatten())
@@ -1026,6 +1070,14 @@ fn wheel_pan_delta(scroll: Vec2, shift: bool, sensitivity: f32) -> Vec2 {
 }
 
 impl Canvas {
+    pub(crate) fn floating_outline_rect(&self, area: Rect) -> Option<Rect> {
+        if !self.show_floating_outline {
+            return None;
+        }
+        let index = self.layout_cache.as_ref()?.outline.as_ref()?;
+        outliner::floating_rect(area, self.navigator_rect(area), index.rows)
+    }
+
     pub(crate) fn navigator_rect(&self, area: Rect) -> Option<Rect> {
         if !self.show_navigator {
             return None;
@@ -1104,6 +1156,7 @@ impl Canvas {
             wheel_zoom: self.wheel_zoom,
             wheel_sensitivity: self.wheel_sensitivity,
             show_navigator: self.show_navigator,
+            show_floating_outline: self.show_floating_outline,
             show_quick_add: self.show_quick_add,
             ..Default::default()
         };
@@ -1216,7 +1269,7 @@ impl Canvas {
             let built = Map::build_with_theme(&p, sheet, self.layout, self.palette, dark_paper);
             #[cfg(test)]
             { self.layout_builds += 1; }
-            self.layout_cache = Some(LayoutCache { key, map: built });
+            self.layout_cache = Some(LayoutCache { key, map: built, outline: None });
         }
         let mut cached = self.layout_cache.take().unwrap();
         let map = &mut cached.map;
@@ -1271,6 +1324,17 @@ impl Canvas {
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let base_view = View { origin: area.center() + self.pan, z: self.zoom };
         let navigator = self.navigator_rect(area).and_then(|outer| navigator_layout(outer, map));
+        let outline = if self.show_floating_outline {
+            let index = cached.outline.get_or_insert_with(|| OutlineIndex::new(map));
+            outliner::floating_rect(area, navigator.map(|nav| nav.outer), index.rows)
+                .map(|rect| (index, rect))
+        } else {
+            cached.outline = None;
+            None
+        };
+        let pointer_in_outline = outline.as_ref().is_some_and(|(_, rect)| {
+            ui.is_enabled() && ui.rect_contains_pointer(*rect) && !response.context_menu_opened()
+        });
         if navigator.is_none() || !ui.is_enabled() {
             self.navigator_grab = None;
         }
@@ -1303,7 +1367,7 @@ impl Canvas {
         if navigator_interaction {
             ui.ctx().set_cursor_icon(if self.navigator_grab.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::PointingHand });
         }
-        let canvas_pointer = !navigator_interaction;
+        let canvas_pointer = !navigator_interaction && !pointer_in_outline;
         if canvas_pointer && response.contains_pointer() && !response.context_menu_opened() {
             if let Some(pt) = pointer {
                 let (scale, scroll, shift) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.modifiers.shift));
@@ -1838,6 +1902,25 @@ impl Canvas {
                 preview.multiply_opacity(NAVIGATOR_IDLE_OPACITY);
             }
             paint_navigator(&preview, layout, map, view, area, &selected_set, paper, dark_paper);
+        }
+        if let Some((index, rect)) = outline {
+            let id = response.id.with(("floating-outline", doc.resource_id, self.sheet.as_deref(), map.nodes[0].id()));
+            let action = outliner::show_floating(ui, id, rect, pointer_in_outline, index.rows, |row| {
+                let node = &map.nodes[index.node_index(row)];
+                outliner::FloatingRow {
+                    id: node.id(),
+                    title: &node.raw_title,
+                    depth: node.depth,
+                    branch: node.branch,
+                    selected: selected_set.contains(node.id()),
+                }
+            });
+            if let Some(action) = action {
+                if let Action::Select(id) | Action::Edit(id) = &action {
+                    self.center_on = Some(id.clone());
+                }
+                actions.push(action);
+            }
         }
         for (j, r) in saved_rects {
             map.nodes[j].rect = r;
@@ -3532,6 +3615,126 @@ mod tests {
     }
 
     #[test]
+    fn floating_outline_matches_attached_preorder_across_auxiliary_topics() {
+        let sheet = json!({"rootTopic":{"id":"r","children":{"attached":[
+            {"id":"a","children":{
+                "attached":[{"id":"x"}],
+                "callout":[{"id":"note","children":{"attached":[{"id":"inside"}]}}],
+                "summary":[{"id":"s","children":{"attached":[{"id":"detail"}]}}]
+            },"summaries":[{"topicId":"s","range":"(0,0)"}]},
+            {"id":"b","branch":"folded","children":{"attached":[{"id":"hidden"}]}},
+            {"id":"c","children":{"detached":[{"id":"free"}]}}
+        ]}}});
+        let mut h = DragHarness::new(0);
+        h.frame(&sheet, vec![]);
+        let cache = h.c.layout_cache.as_ref().unwrap();
+        let index = cache.outline.as_ref().unwrap();
+        let node = |i| &cache.map.nodes[index.node_index(i)];
+        assert_eq!((0..index.rows).map(|i| node(i).id()).collect::<Vec<_>>(), ["r", "a", "x", "b", "c"]);
+        assert_eq!(node(2).depth, 2);
+        assert!(node(3).branch.has_kids && node(3).folded());
+        assert!(node(4).can_fold() && !node(4).branch.has_kids);
+    }
+
+    #[test]
+    fn floating_outline_title_clicks_share_selection_and_edit_actions() {
+        use egui::{Event, Modifiers, PointerButton};
+        let sheet = json!({"rootTopic":{"id":"r","title":"Root","children":{"attached":[{"id":"a","title":"Alpha"}]}}});
+        let doc = Document::blank();
+        for (modifiers, expected) in [
+            (Modifiers::NONE, Action::Select("a".into())),
+            (Modifiers::CTRL, Action::ToggleSelect("a".into())),
+            (Modifiers::SHIFT, Action::RangeSelect("a".into())),
+        ] {
+            let ctx = egui::Context::default();
+            let mut canvas = Canvas::default();
+            let mut frame = |events| {
+                let mut actions = vec![];
+                let mut area = Rect::NOTHING;
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 560.))),
+                    events, modifiers, ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        area = ui.available_rect_before_wrap();
+                        actions = canvas.show(ui, &sheet, "r", &mut None, &doc);
+                    });
+                });
+                (canvas.floating_outline_rect(area).unwrap(), actions)
+            };
+            let pos = frame(vec![]).0.left_top() + vec2(68., 41.);
+            let mut click = || {
+                let button = |pressed| Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers };
+                assert!(frame(vec![Event::PointerMoved(pos), button(true)]).1.is_empty());
+                frame(vec![button(false)]).1
+            };
+            assert_eq!(click(), vec![expected]);
+            if modifiers == Modifiers::NONE {
+                assert_eq!(click(), vec![Action::Edit("a".into())]);
+            }
+        }
+    }
+
+    #[test]
+    fn floating_outline_hover_wheel_and_visibility_reuse_layout() {
+        use egui::{Event, Modifiers, MouseWheelUnit, Shape};
+        let topics: Vec<_> = (0..80).map(|i| json!({"id":format!("n{i}"),"title":format!("Item {i}")})).collect();
+        let sheet = json!({"rootTopic":{"id":"r","title":"Root","children":{"attached":topics}}});
+        let ctx = egui::Context::default();
+        let doc = Document::blank();
+        let mut canvas = Canvas::default();
+        let frame = |c: &mut Canvas, events| {
+            let mut area = Rect::NOTHING;
+            let output = ctx.run(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(760., 386.))),
+                events,
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    area = ui.available_rect_before_wrap();
+                    assert!(c.show(ui, &sheet, "r", &mut None, &doc).is_empty());
+                });
+            });
+            let Some(rect) = c.floating_outline_rect(area) else { return (Rect::NOTHING, 0, Vec::new()); };
+            assert!(!rect.intersects(c.navigator_rect(area).unwrap()));
+            let opacity = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Rect(r) if r.rect == rect => Some(r.fill.a()),
+                _ => None,
+            }).expect("floating outline panel");
+            let labels = output.shapes.iter().filter_map(|s| match &s.shape {
+                Shape::Text(t) if rect.contains_rect(s.clip_rect) && t.galley.job.text.starts_with("Item ") =>
+                    Some(t.galley.job.text.clone()),
+                _ => None,
+            }).collect::<Vec<_>>();
+            (rect, opacity, labels)
+        };
+        let (rect, idle, before) = frame(&mut canvas, vec![]);
+        assert!((127..=128).contains(&idle));
+        assert!(!before.is_empty() && before.len() < 10);
+        let camera = (canvas.pan, canvas.zoom);
+        assert_eq!(frame(&mut canvas, vec![Event::PointerMoved(rect.center())]).1, 255);
+        for zoom in [false, true] {
+            canvas.wheel_zoom = zoom;
+            frame(&mut canvas, vec![Event::MouseWheel {
+                unit: MouseWheelUnit::Point, delta: vec2(0., -120.), modifiers: Modifiers::NONE,
+            }]);
+            let (_, _, after) = frame(&mut canvas, vec![]);
+            assert_ne!(after, before);
+            assert_eq!((canvas.pan, canvas.zoom), camera);
+        }
+        assert_eq!(frame(&mut canvas, vec![Event::PointerMoved(rect.max + vec2(8., 0.))]).1, idle);
+        canvas.show_floating_outline = false;
+        assert_eq!(frame(&mut canvas, vec![]).1, 0);
+        assert!(canvas.layout_cache.as_ref().unwrap().outline.is_none());
+        canvas.show_floating_outline = true;
+        assert_eq!(frame(&mut canvas, vec![]).1, idle);
+        assert_eq!(canvas.layout_builds, 1);
+        canvas.show_floating_outline = false;
+        canvas.reset_for_sheet();
+        assert!(!canvas.show_floating_outline);
+    }
+
+    #[test]
     fn navigator_fits_the_map_and_centers_the_canvas_at_the_grabbed_point() {
         let sheet = json!({
             "rootTopic": {
@@ -3811,6 +4014,11 @@ mod tests {
         };
         run(&mut canvas);
         assert!(canvas.cached_map_for(&sheet).unwrap().nodes.len() >= 3000);
+        let cached = canvas.layout_cache.as_ref().unwrap();
+        assert!(cached.map.first_outline_gap.is_none());
+        let index = cached.outline.as_ref().unwrap();
+        assert_eq!(index.rows, 3001);
+        assert_eq!(index.gaps.capacity(), 0);
         assert_eq!(canvas.layout_builds, 1);
         canvas.pan += vec2(30., 15.);
         run(&mut canvas);

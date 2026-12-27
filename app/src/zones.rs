@@ -373,6 +373,7 @@ impl Editor {
     fn zone_controls(&mut self, ui: &mut Ui, area: Rect, frame: &FrameData) -> bool {
         let requested = self.zone_active();
         self.resolve_zone_command(frame);
+        let over_outline = self.canvas.floating_outline_rect(area).is_some_and(|r| ui.rect_contains_pointer(r));
         if let Tool::Draw(start) = &mut self.zone_tool {
             let hit = ui
                 .interact(area, ui.id().with("zone-draw"), Sense::click_and_drag())
@@ -384,7 +385,7 @@ impl Editor {
                 return true;
             }
             if let Some(pt) = pointer {
-                if hit.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) {
+                if !over_outline && hit.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) {
                     *start = Some(world(pt));
                 }
                 if let Some(from) = *start {
@@ -424,7 +425,7 @@ impl Editor {
             return true;
         }
         let mut blocked = requested;
-        if matches!(self.zone_tool, Tool::Idle) {
+        if !over_outline && matches!(self.zone_tool, Tool::Idle) {
             for (id, origin, size, grip) in &frame.handles {
                 let grip = grip.intersect(area);
                 if !grip.is_positive() {
@@ -563,7 +564,7 @@ mod tests {
         assert!(editor.panel == Panel::None);
         let id = editor.selected.clone();
         let pan = editor.canvas.pan;
-        let background = area.left_top() + vec2(25., 25.);
+        let background = area.right_top() + vec2(-25., 25.);
         for escape in [false, true, false] {
             click(&mut editor, pt);
             assert_eq!(editor.selected, id);
@@ -592,6 +593,43 @@ mod tests {
         click(&mut editor, background);
         assert!((editor.canvas.pan - pan - delta).length() < 0.01);
         assert!(!editor.dirty && !editor.history_available(true));
+    }
+
+    #[test]
+    fn floating_outline_centers_topics_and_shares_fold_and_undo() {
+        use super::super::Panel;
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(None, None);
+        let mut doc = Document::blank();
+        doc.sheets[0]["rootTopic"] = json!({"id":"r","title":"Root","children":{"attached":[
+            {"id":"a","title":"Alpha","children":{"attached":[{"id":"b","title":"Bravo"}]}}
+        ]}});
+        editor.reset(doc, None);
+        let area = map_frame(&ctx, &mut editor, vec![]);
+        let outline = editor.canvas.floating_outline_rect(area).unwrap();
+        let click = |editor: &mut Editor, pos| {
+            for pressed in [true, false] {
+                map_frame(&ctx, editor, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        };
+        editor.canvas.pan = vec2(1600., -850.);
+        click(&mut editor, outline.left_top() + vec2(68., 41.));
+        assert_eq!(editor.selection, ["a"]);
+        assert!(editor.panel == Panel::None && !editor.dirty);
+        map_frame(&ctx, &mut editor, vec![]);
+        let (x, y) = editor.canvas.topic_centers(&ctx, editor.sheet())["a"];
+        assert!((editor.canvas.pan + vec2(x, y) * editor.canvas.zoom).length() < 0.01);
+
+        click(&mut editor, outline.left_top() + vec2(28., 41.));
+        assert_eq!(editor.node()["branch"], "folded");
+        map_frame(&ctx, &mut editor, vec![]);
+        assert!(editor.canvas.floating_outline_rect(area).unwrap().height() < outline.height());
+        editor.history(true);
+        map_frame(&ctx, &mut editor, vec![]);
+        assert_eq!(editor.canvas.floating_outline_rect(area), Some(outline));
+        assert_ne!(editor.node()["branch"], "folded");
     }
 
     #[test]

@@ -16,7 +16,7 @@
 | Branch Styles (5 line shapes × 7 arrow ends × 6 line patterns) | `canvas.rs` (`branch_rail`, `draw_endpoint`, `patterned_line`, `dashed_polyline`), `format_sidebar.rs`, `topic_inspector.rs`, `export.rs` | `canvas::tests::every_branch_option_in_the_inspector_is_handled_by_the_painter`, `canvas::tests::dash_patterns_keep_their_own_rhythm`, `canvas::tests::bracket_rail_sits_next_to_the_parent_and_siblings_share_it` |
 | Slide Sidebar & Preview | `slide_sidebar.rs` | `editor::slide_sidebar::tests::*` |
 | Fullscreen Pitch Player (themed deck, aspect letterbox, breadcrumbs, notes, auto-hiding chrome) | `pitch.rs`, `slide_sidebar.rs` | `pitch::tests::*` |
-| Outliner | `outliner.rs`, `editor.rs` | `editor::tests::outliner_indent_outdent_and_move_sibling_undo_cleanly` |
+| Full and floating outlines | `outliner.rs`, `editor.rs`, `canvas.rs`, `zones.rs`, `settings.rs`, `workspace.rs` | `canvas::tests::floating_outline_*`, `editor::zones::tests::floating_outline_centers_topics_and_shares_fold_and_undo`, `editor::tests::outliner_indent_outdent_and_move_sibling_undo_cleanly`, `settings::tests::settings_json_round_trip_and_legacy_migration` |
 | Sibling Reordering (右键 `上移`/`下移`, `⌥↑`/`⌥↓`) | `canvas.rs`, `navigation.rs`, `editor.rs` | `canvas::tests::reorder_target_steps_one_slot_inside_the_painted_lane`, `editor::tests::option_arrows_step_the_topic_inside_its_painted_lane` |
 | Drag Reordering (gap band, near-miss guard, edge auto-scroll) | `canvas.rs` | `canvas::tests::dropping_between_siblings_reorders_and_a_near_miss_does_not_detach` |
 | Gantt Chart (Real Calendar Dates) | `gantt.rs`, `task_sidebar.rs` | `gantt::tests::*`, `editor::task_sidebar::tests::*` |

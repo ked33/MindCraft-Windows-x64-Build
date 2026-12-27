@@ -11,7 +11,7 @@
 - `main.rs` / `windows_graphics.rs`: Windows starts wgpu with the OpenGL backend when `WGPU_BACKEND` is unset, then retries the original backend selection once if graphics initialization fails. An explicit `WGPU_BACKEND` value is preserved.
 - `slide_sidebar.rs` / `pitch.rs`: Dedicated `Panel::Slide` sidebar and fullscreen Pitch presentation mode.
 - `search_sidebar.rs` / `task_sidebar.rs` / `marker_sidebar.rs`: Left `280pt` Search/Replace and Task scheduling sidebars, plus right Markers/Stickers/Illustrations sidebar.
-- `outliner.rs` / `gantt.rs`: Outliner view and real-date Gantt chart view.
+- `outliner.rs` / `gantt.rs`: Full outliner, virtualized floating outline in the upper-left canvas corner, and real-date Gantt chart. Both outlines share branch, title and click handling.
 - `settings.rs`: `AppSettings` JSON persistence and macOS left-rail `SettingsModal` (`General`, `Editor`, `Calendar`, `Export`, `Shortcuts`), including canvas navigator visibility and wheel sensitivity with Shift-wheel horizontal panning.
 - `document.rs` / `import.rs` / `export.rs` / `pdf_export.rs` / `md_sync.rs` / `recovery.rs` / `templates.rs`: `.xmind` & `.mindcraft` ZIP read/write with thumbnail generation, bidirectional `.md` sync (`md_sync.rs`), external format import/export (including Markdown image asset extraction, batch export, and multi-page vector PDF via `ttf-parser` + `flate2`), crash recovery snapshots, and built-in templates.
 - `macos_window.rs`: Cocoa FFI for macOS traffic-light positioning (`TITLEBAR_H = 44.0`, `TRAFFIC_LIGHT_CENTER_Y = 22.0`), app menu localization, dock icon sync, and Finder open-file events.

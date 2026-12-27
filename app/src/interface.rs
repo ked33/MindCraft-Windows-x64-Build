@@ -1389,6 +1389,15 @@ impl Editor {
                 anchor.x = nav.right() + 10.;
             }
         }
+        if let Some(outline) = self.canvas.floating_outline_rect(canvas) {
+            let room = anchor.y - outline.bottom() - 56.;
+            if room >= 32. {
+                height = height.min(room);
+            } else {
+                anchor.x = anchor.x.max(outline.right() + 10.);
+                anchor.y = canvas.bottom() - 14.;
+            }
+        }
         Area::new(Id::new("map-marker-legend")).movable(false).pivot(Align2::LEFT_BOTTOM)
             .fixed_pos(anchor).show(ctx, |ui| {
                 Frame::popup(ui.style()).show(ui, |ui| {
